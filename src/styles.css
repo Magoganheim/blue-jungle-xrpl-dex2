@@ -1,22 +1,54 @@
 @import "tailwindcss";
+@import "@fontsource/ibm-plex-sans/latin-400.css";
+@import "@fontsource/ibm-plex-sans/latin-500.css";
+@import "@fontsource/ibm-plex-sans/latin-600.css";
+@import "@fontsource/instrument-serif/latin-400.css";
 
 @theme {
-  --font-sans: "Liberation Sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
-  --color-bg: #f4f1ea;
-  --color-fg: #1c1915;
-  --color-muted: #5c564c;
-  --color-accent: #0f6e56;
-  --color-surface: #fffdf8;
-  --color-border: #e4ddd0;
+  --font-sans: "IBM Plex Sans", "Liberation Sans", sans-serif;
+  --font-display: "Instrument Serif", Georgia, serif;
+  --color-bg: #101612;
+  --color-surface: #18211c;
+  --color-raised: #212c26;
+  --color-fg: #e7f0e4;
+  --color-muted: #8d9c90;
+  --color-brass: #e0a45a;
+  --color-leaf: #7dcea0;
+  --color-clay: #e07a5f;
+  --color-border: #2c3b33;
+  --radius-desk: 0.75rem;
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background: var(--color-bg);
+    color: var(--color-fg);
+    min-height: 100vh;
   }
 
   button:not(:disabled),
   [role="button"]:not(:disabled) {
     cursor: pointer;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-brass);
+    outline-offset: 2px;
   }
 }

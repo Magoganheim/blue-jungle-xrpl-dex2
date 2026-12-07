@@ -41,6 +41,17 @@ XRPL Jungle Dex is a trading desk built for the XRP Ledger. The app does not hol
 
 Built with Grok App Builder. This repository documents the project and points to the live deployment.
 
+## Environment
+
+Set these on the server. None of them are hardcoded, and none of the secrets are sent to the browser. See `agent.md` for how they are used.
+
+- `XAMAN_API_KEY`
+- `XAMAN_API_SECRET`
+- `COOKIE_SECRET` (at least 16 characters)
+- `WALLETCONNECT_PROJECT_ID`
+- `DESK_FEE_ADDRESS`
+- `XRPL_TO_API_KEY` (optional)
+
 ---
 
 *Not financial advice. Trade at your own risk.*
