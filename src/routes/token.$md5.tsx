@@ -67,7 +67,7 @@ function TokenPage() {
         <div className="mt-3 grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
           <article>
             <div className="flex items-center gap-3">
-              <TokenLogo md5={token.md5} ticker={token.ticker} />
+              <TokenLogo md5={token.md5} ticker={token.ticker} issuer={token.issuer} currency={token.currency} />
               <div className="min-w-0">
                 <h1 className="font-display text-4xl leading-none">{token.name}</h1>
                 <p className="mt-1 truncate text-sm text-muted">
