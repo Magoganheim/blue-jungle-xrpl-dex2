@@ -39,7 +39,7 @@ Market cap is the `marketcap` field and is already in XRP. It is the default sor
 | Market cap | `marketcap` (XRP) |
 | Liquidity | `tvl` (XRP) |
 | Volume | `vol24hxrp`, else `vol24h` |
-| Age | `dateon` (ms) |
+| Age | `dateon` (ms), stored as `issuedAt`. The board formats a two-unit age from that timestamp on each render (`12m`, `5h 20m`, `3d 4h`, `2mo 12d`, `2y 3mo`), not from a cached duration |
 | Verified | `verified` |
 | Description | `description` on the detail call (`?desc=yes`) |
 | Links | `domain`, `whitepaper`, `social.*` |
