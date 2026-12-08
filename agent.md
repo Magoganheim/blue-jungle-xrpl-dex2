@@ -13,7 +13,7 @@ Base URL: `https://api.xrpl.to/v1`. Optional header `X-Api-Key` from `XRPL_TO_AP
 | Board page | `GET /tokens?limit=100&offset=N&sort=…&order=desc` | One page, 100 rows |
 | Search | same list path plus `filter=` | Ticker, name, or issuer text |
 | Detail | `GET /token/{md5}?desc=yes` | The open token only |
-| Logo | `https://s1.xrpl.to/token/{md5}` | The desk fetches that URL and serves `/logo/{md5}`. A failed fetch is an initials SVG, still HTTP 200 |
+| Logo | Images only may come from First Ledger. Order: `https://s1.xrpl.to/token/{md5}`, then `POST https://api.firstledger.net/api/token` with issuer and currency, reading only `image_ref` on `https://token-cdn.firstledger.net`, then a generated initials SVG. The desk serves `/logo/{md5}` so the browser never calls those hosts. A non-image, a file under 64 bytes, or a fetch failure is a miss. Hits and misses are cached in memory |
 
 Sorts, all still the `/tokens` endpoint:
 

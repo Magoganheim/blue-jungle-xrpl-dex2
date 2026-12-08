@@ -14,7 +14,9 @@ This repository is linked to the live deployment above.
 
 **Only use [xrpl.to](https://xrpl.to) for all token data.**
 
-Do not use any other sources. All market quotes, token info, liquidity, volume, and related data must come exclusively from xrpl.to.
+Do not use any other sources for market quotes, token info, liquidity, volume, or related data. Those come exclusively from xrpl.to.
+
+**Images are the one exception.** If xrpl.to has no logo, the desk may load a token image from [First Ledger](https://firstledger.net). Nothing else is taken from First Ledger. Order: `https://s1.xrpl.to/token/{md5}`, then First Ledger (`image_ref` on `https://token-cdn.firstledger.net`), then a generated initials mark.
 
 ## Features
 
