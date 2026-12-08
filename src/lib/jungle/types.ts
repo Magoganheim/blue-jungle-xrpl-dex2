@@ -21,7 +21,7 @@ export type MarketToken = {
   change24hPct: number;
   marketcapXrp: number;
   liquidityXrp: number;
-  volumeXrp: number;
+  volumeXrp: number | null;
   ageMs: number | null;
   issuedAt: number | null;
   verified: boolean;
