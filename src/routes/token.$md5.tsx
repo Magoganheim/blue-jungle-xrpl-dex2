@@ -4,31 +4,13 @@ import { DeskShell } from "@/components/jungle/shell";
 import { TokenLogo } from "@/components/jungle/token-logo";
 import { TradeTicket } from "@/components/jungle/trade-ticket";
 import { getToken } from "@/lib/jungle/desk";
-import { useNow } from "@/components/jungle/use-now";
-import { changeTone, formatAge, formatLaunchDate, formatPct, formatXrp, shortAddress } from "@/lib/jungle/format";
+import { changeTone, formatAge, formatPct, formatXrp, shortAddress } from "@/lib/jungle/format";
 import { sanitizeHttpUrl } from "@/lib/jungle/urls";
 
 export const Route = createFileRoute("/token/$md5")({
   loader: ({ params }) => getToken({ data: { md5: params.md5 } }),
   component: TokenPage,
 });
-
-function AgeStat({ issuedAt, now }: { issuedAt: number | null; now: number }) {
-  const age = formatAge(issuedAt, now);
-  const launched = formatLaunchDate(issuedAt);
-  return (
-    <div
-      className="rounded-desk border border-border bg-surface px-3 py-3"
-      title={launched ?? undefined}
-    >
-      <div className="text-xs tracking-wide text-muted uppercase">Age</div>
-      <div className="mt-1 text-lg tabular-nums" aria-label={launched ? `${age}. ${launched}` : age}>
-        {age}
-      </div>
-      {launched ? <p className="mt-1 text-sm text-muted">{launched}</p> : null}
-    </div>
-  );
-}
 
 function Stat({ label, value, prominent = false }: { label: string; value: string; prominent?: boolean }) {
   return (
@@ -52,7 +34,6 @@ function TokenPage() {
     refetchInterval: 30_000,
   });
   const token = query.data?.token;
-  const now = useNow();
 
   return (
     <DeskShell>
@@ -92,7 +73,7 @@ function TokenPage() {
               <Stat label="Market cap" value={`${formatXrp(token.marketcapXrp)} XRP`} prominent />
               <Stat label="Liquidity" value={`${formatXrp(token.liquidityXrp)} XRP`} />
               <Stat label="Volume" value={`${formatXrp(token.volumeXrp)} XRP`} />
-              <AgeStat issuedAt={token.issuedAt} now={now} />
+              <Stat label="Age" value={formatAge(token.ageMs)} />
             </div>
             <p className="mt-3 break-all text-sm text-muted">
               Issuer {token.issuer}

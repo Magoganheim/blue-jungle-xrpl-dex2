@@ -2,12 +2,11 @@ import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { getMarkets, searchMarkets } from "@/lib/jungle/desk";
-import { changeTone, formatAge, formatLaunchDate, formatPct, formatXrp, shortAddress } from "@/lib/jungle/format";
+import { changeTone, formatAge, formatPct, formatXrp, shortAddress } from "@/lib/jungle/format";
 import { matchesQuery } from "@/lib/jungle/search";
 import { FILTERS, type FilterId, type MarketToken, type MarketsPayload } from "@/lib/jungle/types";
 import { useDeskSearch } from "@/lib/jungle/wallet-store";
 import { TokenLogo } from "./token-logo";
-import { useNow } from "./use-now";
 
 const LABELS: Record<FilterId, string> = {
   trending: "Trending",
@@ -30,24 +29,12 @@ function Metric({ label, value, prominent = false }: { label: string; value: str
   );
 }
 
-function TokenIdentity({ token, now }: { token: MarketToken; now: number }) {
-  const age = formatAge(token.issuedAt, now);
-  const launched = formatLaunchDate(token.issuedAt);
-  const label = launched ? `${token.name}, ${age}. ${launched}` : `${token.name}, ${age}`;
+function TokenIdentity({ token }: { token: MarketToken }) {
   return (
     <span className="flex min-w-0 items-center gap-3">
       <TokenLogo md5={token.md5} ticker={token.ticker} />
       <span className="min-w-0">
-        <span className="flex min-w-0 items-center gap-2">
-          <span className="truncate font-medium">{token.name}</span>
-          <span
-            className="shrink-0 rounded-full bg-bg px-2 py-0.5 text-xs text-muted"
-            title={launched ?? undefined}
-            aria-label={label}
-          >
-            {age}
-          </span>
-        </span>
+        <span className="block truncate font-medium">{token.name}</span>
         <span className="block truncate text-sm text-muted">
           {token.ticker}
           <span className="px-1">·</span>
@@ -65,7 +52,6 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
   const [more, setMore] = useState<MarketToken[]>([]);
   const [loadingMore, setLoadingMore] = useState(false);
   const q = useDeskSearch((state) => state.q);
-  const now = useNow();
   const [debounced, setDebounced] = useState("");
 
   useEffect(() => {
@@ -152,24 +138,10 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
                 >
                   <TokenLogo md5={token.md5} ticker={token.ticker} size="sm" />
                   <span className="min-w-0">
-                    <span className="flex items-center gap-2">
-                      <span className="truncate text-sm font-medium">{token.ticker}</span>
-                      <span
-                        className="shrink-0 text-xs text-muted"
-                        title={formatLaunchDate(token.issuedAt) ?? undefined}
-                        aria-label={
-                          formatLaunchDate(token.issuedAt)
-                            ? `${formatAge(token.issuedAt, now)}. ${formatLaunchDate(token.issuedAt)}`
-                            : formatAge(token.issuedAt, now)
-                        }
-                      >
-                        {formatAge(token.issuedAt, now)}
-                      </span>
-                    </span>
-                    <span className="block truncate text-sm text-brass tabular-nums">
-                      {formatXrp(token.marketcapXrp)} XRP
-                    </span>
+                    <span className="block truncate text-sm font-medium">{token.ticker}</span>
+                    <span className="block text-sm text-brass tabular-nums">{formatXrp(token.marketcapXrp)} XRP</span>
                   </span>
+                  <span className="ml-auto text-sm text-muted">{formatAge(token.ageMs)}</span>
                 </Link>
               </li>
             ))}
@@ -194,6 +166,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
               <th className="px-3 font-medium text-brass">Market cap</th>
               <th className="px-3 font-medium">Liquidity</th>
               <th className="px-3 font-medium">Volume</th>
+              <th className="px-3 font-medium">Age</th>
             </tr>
           </thead>
           <tbody>
@@ -201,14 +174,15 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
               <tr key={token.md5} className="bg-surface">
                 <td className="rounded-l-desk px-3 py-3">
                   <Link to="/token/$md5" params={{ md5: token.md5 }} className="block min-h-11">
-                    <TokenIdentity token={token} now={now} />
+                    <TokenIdentity token={token} />
                   </Link>
                 </td>
                 <td className="px-3 tabular-nums">{formatXrp(token.priceXrp)}</td>
                 <td className={`px-3 tabular-nums ${changeTone(token.change24hPct)}`}>{formatPct(token.change24hPct)}</td>
                 <td className="px-3 text-lg font-medium text-brass tabular-nums">{formatXrp(token.marketcapXrp)}</td>
                 <td className="px-3 text-sm tabular-nums text-muted">{formatXrp(token.liquidityXrp)}</td>
-                <td className="rounded-r-desk px-3 text-sm tabular-nums text-muted">{formatXrp(token.volumeXrp)}</td>
+                <td className="px-3 text-sm tabular-nums text-muted">{formatXrp(token.volumeXrp)}</td>
+                <td className="rounded-r-desk px-3 text-sm text-muted">{formatAge(token.ageMs)}</td>
               </tr>
             ))}
           </tbody>
@@ -222,7 +196,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
               params={{ md5: token.md5 }}
               className="block rounded-desk border border-border bg-surface p-3"
             >
-              <TokenIdentity token={token} now={now} />
+              <TokenIdentity token={token} />
               <div className="mt-3 grid grid-cols-2 gap-3">
                 <Metric label="Market cap" value={`${formatXrp(token.marketcapXrp)} XRP`} prominent />
                 <Metric label="Price" value={formatXrp(token.priceXrp)} />
@@ -234,6 +208,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
                 </div>
                 <Metric label="Liquidity" value={formatXrp(token.liquidityXrp)} />
                 <Metric label="Volume" value={formatXrp(token.volumeXrp)} />
+                <Metric label="Age" value={formatAge(token.ageMs)} />
               </div>
             </Link>
           </li>
