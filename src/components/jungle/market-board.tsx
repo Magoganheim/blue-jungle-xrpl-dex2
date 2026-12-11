@@ -41,7 +41,7 @@ function TokenIdentity({ token, now }: { token: MarketToken; now: number }) {
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate font-medium">{token.name}</span>
           <span
-            className="shrink-0 rounded-full bg-bg px-2 py-0.5 text-xs text-muted"
+            className="shrink-0 rounded-full border border-accent/40 bg-raised px-2 py-0.5 text-xs text-accent"
             title={launched ?? undefined}
             aria-label={label}
           >
@@ -125,7 +125,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
           </p>
         </div>
       </div>
-      <div className="mt-4 flex gap-2 overflow-x-auto pb-1" role="tablist" aria-label="Market filters">
+      <div className="mt-4 flex w-full min-w-0 gap-2 overflow-x-auto pb-1" role="tablist" aria-label="Market filters">
         {FILTERS.map((id) => (
           <button
             key={id}
@@ -142,7 +142,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
       {launch.length > 0 ? (
         <section className="mt-4" aria-label="Launch watch">
           <h2 className="text-sm text-muted">Launch watch</h2>
-          <ul className="mt-2 flex gap-2 overflow-x-auto pb-1">
+          <ul className="mt-2 flex w-full min-w-0 gap-2 overflow-x-auto pb-1">
             {launch.map((token) => (
               <li key={token.md5}>
                 <Link
@@ -198,7 +198,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
           </thead>
           <tbody>
             {tokens.map((token) => (
-              <tr key={token.md5} className="bg-surface">
+              <tr key={token.md5} className="bg-surface glow-card motion-safe:transition-colors hover:bg-raised">
                 <td className="rounded-l-desk px-3 py-3">
                   <Link to="/token/$md5" params={{ md5: token.md5 }} className="block min-h-11">
                     <TokenIdentity token={token} now={now} />
@@ -220,7 +220,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
             <Link
               to="/token/$md5"
               params={{ md5: token.md5 }}
-              className="block rounded-desk border border-border bg-surface p-3"
+              className="glow-card block rounded-desk border border-border bg-surface p-3"
             >
               <TokenIdentity token={token} now={now} />
               <div className="mt-3 grid grid-cols-2 gap-3">

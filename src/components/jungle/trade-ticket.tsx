@@ -111,7 +111,7 @@ export function TradeTicket({ token }: { token: TokenDetail }) {
   const xamanLink = sanitizeHttpUrl(xaman?.nextUrl ?? "");
 
   return (
-    <section className="rounded-desk border border-border bg-surface p-4">
+    <section className="glow-card rounded-desk border border-border bg-surface p-4">
       <h2 className="font-display text-3xl leading-none">Trade</h2>
       <p className="mt-2 text-sm text-muted">
         Market orders are immediate-or-cancel with a slippage bound. Limit orders rest on the book.
@@ -123,7 +123,7 @@ export function TradeTicket({ token }: { token: TokenDetail }) {
             key={value}
             type="button"
             onClick={() => setSide(value)}
-            className={`min-h-11 rounded-desk text-sm font-medium ${side === value ? "bg-brass text-bg" : "bg-raised text-fg"}`}
+            className={`min-h-11 rounded-desk text-sm font-medium ${side === value ? (value === "buy" ? "btn-buy" : "btn-sell") : "bg-raised text-fg"}`}
           >
             {value === "buy" ? "Buy" : "Sell"}
           </button>

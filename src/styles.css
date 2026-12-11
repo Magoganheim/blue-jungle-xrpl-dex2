@@ -7,15 +7,18 @@
 @theme {
   --font-sans: "IBM Plex Sans", "Liberation Sans", sans-serif;
   --font-display: "Instrument Serif", Georgia, serif;
-  --color-bg: #101612;
-  --color-surface: #18211c;
-  --color-raised: #212c26;
-  --color-fg: #e7f0e4;
-  --color-muted: #8d9c90;
-  --color-brass: #e0a45a;
-  --color-leaf: #7dcea0;
-  --color-clay: #e07a5f;
-  --color-border: #2c3b33;
+  --color-bg: #05070a;
+  --color-surface: #0c1422;
+  --color-raised: #142033;
+  --color-fg: #e8f3ff;
+  --color-muted: #93a9c7;
+  --color-accent: #3ec8ff;
+  --color-accent-deep: #1288c9;
+  --color-brass: #3ec8ff;
+  --color-leaf: #5ee0b5;
+  --color-clay: #ff7d8f;
+  --color-clay-deep: #c43b55;
+  --color-border: #1c314c;
   --radius-desk: 0.75rem;
 }
 
@@ -27,7 +30,12 @@
   }
 
   body {
-    background: var(--color-bg);
+    background-color: var(--color-bg);
+    background-image:
+      radial-gradient(ellipse 90% 42% at 50% -8%, color-mix(in srgb, var(--color-accent) 22%, transparent), transparent 62%),
+      radial-gradient(circle at 8% 18%, color-mix(in srgb, var(--color-leaf) 10%, transparent), transparent 26%),
+      radial-gradient(circle at 92% 8%, color-mix(in srgb, var(--color-accent-deep) 16%, transparent), transparent 24%);
+    background-attachment: fixed;
     color: var(--color-fg);
     min-height: 100vh;
   }
@@ -48,7 +56,30 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--color-brass);
+    outline: 2px solid var(--color-accent);
     outline-offset: 2px;
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-leaf) 28%, transparent);
+  }
+}
+
+@layer components {
+  .canopy {
+    background-image:
+      linear-gradient(180deg, color-mix(in srgb, var(--color-accent) 16%, var(--color-surface)), var(--color-surface) 72%);
+  }
+
+  .btn-buy {
+    background-image: linear-gradient(180deg, var(--color-accent), var(--color-accent-deep));
+    color: var(--color-bg);
+    box-shadow: 0 0 18px color-mix(in srgb, var(--color-accent) 35%, transparent);
+  }
+
+  .btn-sell {
+    background-image: linear-gradient(180deg, var(--color-clay), var(--color-clay-deep));
+    color: var(--color-bg);
+  }
+
+  .glow-card {
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--color-accent) 18%, transparent);
   }
 }

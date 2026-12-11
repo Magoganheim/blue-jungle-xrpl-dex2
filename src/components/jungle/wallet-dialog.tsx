@@ -84,11 +84,11 @@ export function WalletDialog() {
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-bg/70" />
-        <Dialog.Content className="fixed top-1/2 left-1/2 z-50 w-[min(100%-2rem,28rem)] -translate-x-1/2 -translate-y-1/2 rounded-desk border border-border bg-surface p-5">
+        <Dialog.Overlay className="fixed inset-0 z-40 bg-bg/80" />
+        <Dialog.Content className="canopy glow-card fixed top-1/2 left-1/2 z-50 max-h-[85vh] w-[min(100%-2rem,28rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-desk border border-accent/40 p-5">
           <Dialog.Title className="font-display text-3xl leading-none">Connect</Dialog.Title>
           <Dialog.Description className="mt-2 text-sm leading-relaxed text-muted">
-            Non-custodial. This desk never sees your secret. You sign on XRPL mainnet.
+            Xaman and Joey sign on XRPL mainnet. This desk never sees your secret.
           </Dialog.Description>
           {address ? (
             <p className="mt-4 text-sm text-fg">
@@ -106,7 +106,7 @@ export function WalletDialog() {
                     type="button"
                     disabled={busy != null || unavailable}
                     onClick={() => void connect(wallet.id)}
-                    className="flex min-h-11 w-full items-center justify-between gap-3 rounded-desk border border-border bg-bg px-3 py-2 text-left hover:border-brass disabled:opacity-50"
+                    className={`flex min-h-11 w-full items-center justify-between gap-3 rounded-desk border bg-bg px-3 py-2 text-left motion-safe:transition-colors hover:border-accent disabled:opacity-50 ${wallet.id === "xaman" || wallet.id === "joey" ? "border-accent/50" : "border-border"}`}
                   >
                     <span>
                       <span className="block text-sm font-medium">{wallet.label}</span>

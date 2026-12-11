@@ -23,7 +23,7 @@ export const Route = createRootRoute({
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: APP_NAME },
-      { name: "theme-color", content: "#101612" },
+      { name: "theme-color", content: "#05070a" },
       {
         name: "description",
         content: "XRPL Jungle Dex — Trade without monkey business. Live mainnet markets from xrpl.to.",
