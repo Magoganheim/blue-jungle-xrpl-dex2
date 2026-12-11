@@ -10,63 +10,33 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as WhitepaperRouteImport } from './routes/whitepaper'
-import { Route as LogoMd5RouteImport } from './routes/logo.$md5'
-import { Route as TokenMd5RouteImport } from './routes/token.$md5'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const WhitepaperRoute = WhitepaperRouteImport.update({
-  id: '/whitepaper',
-  path: '/whitepaper',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const LogoMd5Route = LogoMd5RouteImport.update({
-  id: '/logo/$md5',
-  path: '/logo/$md5',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const TokenMd5Route = TokenMd5RouteImport.update({
-  id: '/token/$md5',
-  path: '/token/$md5',
-  getParentRoute: () => rootRouteImport,
-} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
-  '/whitepaper': typeof WhitepaperRoute
-  '/logo/$md5': typeof LogoMd5Route
-  '/token/$md5': typeof TokenMd5Route
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
-  '/whitepaper': typeof WhitepaperRoute
-  '/logo/$md5': typeof LogoMd5Route
-  '/token/$md5': typeof TokenMd5Route
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
-  '/whitepaper': typeof WhitepaperRoute
-  '/logo/$md5': typeof LogoMd5Route
-  '/token/$md5': typeof TokenMd5Route
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/whitepaper' | '/logo/$md5' | '/token/$md5'
+  fullPaths: '/'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/whitepaper' | '/logo/$md5' | '/token/$md5'
-  id: '__root__' | '/' | '/whitepaper' | '/logo/$md5' | '/token/$md5'
+  to: '/'
+  id: '__root__' | '/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
-  WhitepaperRoute: typeof WhitepaperRoute
-  LogoMd5Route: typeof LogoMd5Route
-  TokenMd5Route: typeof TokenMd5Route
 }
 
 declare module '@tanstack/react-router' {
@@ -78,35 +48,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/whitepaper': {
-      id: '/whitepaper'
-      path: '/whitepaper'
-      fullPath: '/whitepaper'
-      preLoaderRoute: typeof WhitepaperRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/logo/$md5': {
-      id: '/logo/$md5'
-      path: '/logo/$md5'
-      fullPath: '/logo/$md5'
-      preLoaderRoute: typeof LogoMd5RouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/token/$md5': {
-      id: '/token/$md5'
-      path: '/token/$md5'
-      fullPath: '/token/$md5'
-      preLoaderRoute: typeof TokenMd5RouteImport
-      parentRoute: typeof rootRouteImport
-    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
-  WhitepaperRoute: WhitepaperRoute,
-  LogoMd5Route: LogoMd5Route,
-  TokenMd5Route: TokenMd5Route,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
