@@ -36,7 +36,7 @@ function TokenIdentity({ token, now }: { token: MarketToken; now: number }) {
   const label = launched ? `${token.name}, ${age}. ${launched}` : `${token.name}, ${age}`;
   return (
     <span className="flex min-w-0 items-center gap-3">
-      <TokenLogo md5={token.md5} ticker={token.ticker} issuer={token.issuer} currency={token.currency} />
+      <TokenLogo md5={token.md5} ticker={token.ticker} />
       <span className="min-w-0">
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate font-medium">{token.name}</span>
@@ -150,7 +150,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
                   params={{ md5: token.md5 }}
                   className="flex min-h-11 min-w-44 items-center gap-2 rounded-desk border border-border bg-surface px-3 py-2"
                 >
-                  <TokenLogo md5={token.md5} ticker={token.ticker} issuer={token.issuer} currency={token.currency} size="sm" />
+                  <TokenLogo md5={token.md5} ticker={token.ticker} size="sm" />
                   <span className="min-w-0">
                     <span className="flex items-center gap-2">
                       <span className="truncate text-sm font-medium">{token.ticker}</span>
