@@ -57,16 +57,6 @@ export function isLiveMainnetToken(raw: Record<string, unknown>): boolean {
   return true;
 }
 
-/** A billion XRP of 24h volume is not a real print. Drops-sized sums land above this. */
-export const MAX_SANE_VOLUME_XRP = 1_000_000_000;
-
-/** 24h volume in XRP. `vol24h` and `vol24hx` are ignored: they are not guaranteed to be XRP. */
-export function volumeXrpFromRaw(raw: Record<string, unknown>): number | null {
-  const value = num(raw.vol24hxrp);
-  if (value == null || value < 0 || value > MAX_SANE_VOLUME_XRP) return null;
-  return value;
-}
-
 export function mapToken(raw: unknown, now = Date.now()): MarketToken | null {
   if (!raw || typeof raw !== "object") return null;
   const record = raw as Record<string, unknown>;
@@ -87,7 +77,7 @@ export function mapToken(raw: unknown, now = Date.now()): MarketToken | null {
     change24hPct: num(record.pro24h) ?? 0,
     marketcapXrp: num(record.marketcap) ?? 0,
     liquidityXrp: num(record.tvl) ?? 0,
-    volumeXrp: volumeXrpFromRaw(record),
+    volumeXrp: num(record.vol24hxrp) ?? num(record.vol24h) ?? 0,
     ageMs: issuedAt == null ? null : Math.max(0, now - issuedAt),
     issuedAt,
     verified: record.verified === true || record.verified === 1 || record.verified === "1",

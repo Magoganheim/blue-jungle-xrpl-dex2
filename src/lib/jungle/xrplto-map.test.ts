@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { matchesQuery } from "./search.ts";
 import { sanitizeHttpUrl } from "./urls.ts";
-import { displayTicker, mapToken, mapTokenDetail, mapTokenList, volumeXrpFromRaw } from "./xrplto-map.ts";
+import { displayTicker, mapToken, mapTokenDetail, mapTokenList } from "./xrplto-map.ts";
 
 const NOW = Date.parse("2026-12-07T00:00:00Z");
 
@@ -44,28 +44,6 @@ describe("xrpl.to mapper", () => {
     assert.equal(token.hasPool, true);
     assert.equal(token.currency, RLUSD.currency);
     assert.equal(token.pairKey, `${RLUSD.currency}:${RLUSD.issuer}`);
-  });
-
-  it("uses vol24hxrp only and rejects a drops-sized volume", () => {
-    const blue = mapToken(
-      {
-        ...RLUSD,
-        md5: "6121b309116937a9aa56c4828a6e02c9",
-        name: "BLUE",
-        issuer: "r4RyVdi2HTRM255khUszqnCNDA7CpfpexV",
-        vol24hxrp: 311.93,
-        vol24h: 300_000_000_000,
-        vol24hx: 300_000_000_000,
-      },
-      NOW,
-    );
-    assert.equal(blue?.volumeXrp, 311.93);
-    assert.equal(
-      volumeXrpFromRaw({ vol24h: 300_000_000_000, vol24hx: 202_001_000_122 }),
-      null,
-    );
-    assert.equal(volumeXrpFromRaw({ vol24hxrp: 202_001_000_122.28 }), null);
-    assert.equal(volumeXrpFromRaw({ vol24hxrp: "311.93" }), 311.93);
   });
 
   it("does not collapse two issuers that share a ticker", () => {

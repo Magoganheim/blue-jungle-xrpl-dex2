@@ -193,7 +193,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
               <th className="px-3 font-medium">24h</th>
               <th className="px-3 font-medium text-brass">Market cap</th>
               <th className="px-3 font-medium">Liquidity</th>
-              <th className="px-3 font-medium">Volume (XRP)</th>
+              <th className="px-3 font-medium">Volume</th>
             </tr>
           </thead>
           <tbody>
@@ -233,7 +233,7 @@ export function MarketBoard({ initial }: { initial: MarketsPayload }) {
                   </div>
                 </div>
                 <Metric label="Liquidity" value={formatXrp(token.liquidityXrp)} />
-                <Metric label="Volume (XRP)" value={formatXrp(token.volumeXrp)} />
+                <Metric label="Volume" value={formatXrp(token.volumeXrp)} />
               </div>
             </Link>
           </li>

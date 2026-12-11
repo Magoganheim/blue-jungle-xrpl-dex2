@@ -38,7 +38,7 @@ Market cap is the `marketcap` field and is already in XRP. It is the default sor
 | 24h | `pro24h` (percent). `maxMin24h` is the high/low on the token page |
 | Market cap | `marketcap` (XRP) |
 | Liquidity | `tvl` (XRP) |
-| Volume | `vol24hxrp` only, in XRP. `vol24h` and `vol24hx` are ignored. Missing, negative, or above 1e9 XRP (a drops-sized sum) is shown as — |
+| Volume | `vol24hxrp`, else `vol24h` |
 | Age | `dateon` (ms), stored as `issuedAt`. The board formats a two-unit age from that timestamp on each render (`12m`, `5h 20m`, `3d 4h`, `2mo 12d`, `2y 3mo`), not from a cached duration |
 | Verified | `verified` |
 | Description | `description` on the detail call (`?desc=yes`) |

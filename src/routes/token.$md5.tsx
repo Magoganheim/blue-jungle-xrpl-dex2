@@ -91,7 +91,7 @@ function TokenPage() {
             <div className="mt-5 grid grid-cols-2 gap-2">
               <Stat label="Market cap" value={`${formatXrp(token.marketcapXrp)} XRP`} prominent />
               <Stat label="Liquidity" value={`${formatXrp(token.liquidityXrp)} XRP`} />
-              <Stat label="Volume (XRP)" value={formatXrp(token.volumeXrp)} />
+              <Stat label="Volume" value={`${formatXrp(token.volumeXrp)} XRP`} />
               <AgeStat issuedAt={token.issuedAt} now={now} />
             </div>
             <p className="mt-3 break-all text-sm text-muted">
