@@ -1,5 +1,7 @@
 {
   "title": "XRPL Jungle Dex",
+  "type": "website",
   "card": "custom",
-  "color": "101612"
+  "image": "/og.jpg?v=bluey"
 }
+

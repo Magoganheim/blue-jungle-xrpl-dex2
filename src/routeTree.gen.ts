@@ -10,13 +10,26 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as LeaderboardRouteImport } from './routes/leaderboard'
+import { Route as PortfolioRouteImport } from './routes/portfolio'
 import { Route as WhitepaperRouteImport } from './routes/whitepaper'
-import { Route as LogoMd5RouteImport } from './routes/logo.$md5'
-import { Route as TokenMd5RouteImport } from './routes/token.$md5'
+import { Route as TokenSymbolRouteImport } from './routes/token.$symbol'
+import { Route as UHandleRouteImport } from './routes/u.$handle'
+import { Route as IconIssuerCurrencyRouteImport } from './routes/icon.$issuer.$currency'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LeaderboardRoute = LeaderboardRouteImport.update({
+  id: '/leaderboard',
+  path: '/leaderboard',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const PortfolioRoute = PortfolioRouteImport.update({
+  id: '/portfolio',
+  path: '/portfolio',
   getParentRoute: () => rootRouteImport,
 } as any)
 const WhitepaperRoute = WhitepaperRouteImport.update({
@@ -24,49 +37,88 @@ const WhitepaperRoute = WhitepaperRouteImport.update({
   path: '/whitepaper',
   getParentRoute: () => rootRouteImport,
 } as any)
-const LogoMd5Route = LogoMd5RouteImport.update({
-  id: '/logo/$md5',
-  path: '/logo/$md5',
+const TokenSymbolRoute = TokenSymbolRouteImport.update({
+  id: '/token/$symbol',
+  path: '/token/$symbol',
   getParentRoute: () => rootRouteImport,
 } as any)
-const TokenMd5Route = TokenMd5RouteImport.update({
-  id: '/token/$md5',
-  path: '/token/$md5',
+const UHandleRoute = UHandleRouteImport.update({
+  id: '/u/$handle',
+  path: '/u/$handle',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const IconIssuerCurrencyRoute = IconIssuerCurrencyRouteImport.update({
+  id: '/icon/$issuer/$currency',
+  path: '/icon/$issuer/$currency',
   getParentRoute: () => rootRouteImport,
 } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/leaderboard': typeof LeaderboardRoute
+  '/portfolio': typeof PortfolioRoute
   '/whitepaper': typeof WhitepaperRoute
-  '/logo/$md5': typeof LogoMd5Route
-  '/token/$md5': typeof TokenMd5Route
+  '/token/$symbol': typeof TokenSymbolRoute
+  '/u/$handle': typeof UHandleRoute
+  '/icon/$issuer/$currency': typeof IconIssuerCurrencyRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/leaderboard': typeof LeaderboardRoute
+  '/portfolio': typeof PortfolioRoute
   '/whitepaper': typeof WhitepaperRoute
-  '/logo/$md5': typeof LogoMd5Route
-  '/token/$md5': typeof TokenMd5Route
+  '/token/$symbol': typeof TokenSymbolRoute
+  '/u/$handle': typeof UHandleRoute
+  '/icon/$issuer/$currency': typeof IconIssuerCurrencyRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/leaderboard': typeof LeaderboardRoute
+  '/portfolio': typeof PortfolioRoute
   '/whitepaper': typeof WhitepaperRoute
-  '/logo/$md5': typeof LogoMd5Route
-  '/token/$md5': typeof TokenMd5Route
+  '/token/$symbol': typeof TokenSymbolRoute
+  '/u/$handle': typeof UHandleRoute
+  '/icon/$issuer/$currency': typeof IconIssuerCurrencyRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/whitepaper' | '/logo/$md5' | '/token/$md5'
+  fullPaths:
+    | '/'
+    | '/leaderboard'
+    | '/portfolio'
+    | '/whitepaper'
+    | '/token/$symbol'
+    | '/u/$handle'
+    | '/icon/$issuer/$currency'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/whitepaper' | '/logo/$md5' | '/token/$md5'
-  id: '__root__' | '/' | '/whitepaper' | '/logo/$md5' | '/token/$md5'
+  to:
+    | '/'
+    | '/leaderboard'
+    | '/portfolio'
+    | '/whitepaper'
+    | '/token/$symbol'
+    | '/u/$handle'
+    | '/icon/$issuer/$currency'
+  id:
+    | '__root__'
+    | '/'
+    | '/leaderboard'
+    | '/portfolio'
+    | '/whitepaper'
+    | '/token/$symbol'
+    | '/u/$handle'
+    | '/icon/$issuer/$currency'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  LeaderboardRoute: typeof LeaderboardRoute
+  PortfolioRoute: typeof PortfolioRoute
   WhitepaperRoute: typeof WhitepaperRoute
-  LogoMd5Route: typeof LogoMd5Route
-  TokenMd5Route: typeof TokenMd5Route
+  TokenSymbolRoute: typeof TokenSymbolRoute
+  UHandleRoute: typeof UHandleRoute
+  IconIssuerCurrencyRoute: typeof IconIssuerCurrencyRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -78,6 +130,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/leaderboard': {
+      id: '/leaderboard'
+      path: '/leaderboard'
+      fullPath: '/leaderboard'
+      preLoaderRoute: typeof LeaderboardRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/portfolio': {
+      id: '/portfolio'
+      path: '/portfolio'
+      fullPath: '/portfolio'
+      preLoaderRoute: typeof PortfolioRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/whitepaper': {
       id: '/whitepaper'
       path: '/whitepaper'
@@ -85,18 +151,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WhitepaperRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/logo/$md5': {
-      id: '/logo/$md5'
-      path: '/logo/$md5'
-      fullPath: '/logo/$md5'
-      preLoaderRoute: typeof LogoMd5RouteImport
+    '/token/$symbol': {
+      id: '/token/$symbol'
+      path: '/token/$symbol'
+      fullPath: '/token/$symbol'
+      preLoaderRoute: typeof TokenSymbolRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/token/$md5': {
-      id: '/token/$md5'
-      path: '/token/$md5'
-      fullPath: '/token/$md5'
-      preLoaderRoute: typeof TokenMd5RouteImport
+    '/u/$handle': {
+      id: '/u/$handle'
+      path: '/u/$handle'
+      fullPath: '/u/$handle'
+      preLoaderRoute: typeof UHandleRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/icon/$issuer/$currency': {
+      id: '/icon/$issuer/$currency'
+      path: '/icon/$issuer/$currency'
+      fullPath: '/icon/$issuer/$currency'
+      preLoaderRoute: typeof IconIssuerCurrencyRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -104,9 +177,12 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  LeaderboardRoute: LeaderboardRoute,
+  PortfolioRoute: PortfolioRoute,
   WhitepaperRoute: WhitepaperRoute,
-  LogoMd5Route: LogoMd5Route,
-  TokenMd5Route: TokenMd5Route,
+  TokenSymbolRoute: TokenSymbolRoute,
+  UHandleRoute: UHandleRoute,
+  IconIssuerCurrencyRoute: IconIssuerCurrencyRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

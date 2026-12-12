@@ -1,18 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { MarketBoard } from "@/components/jungle/market-board";
-import { DeskShell } from "@/components/jungle/shell";
-import { getMarkets } from "@/lib/jungle/desk";
+import { Markets } from "@/components/dex/markets";
 
 export const Route = createFileRoute("/")({
-  loader: () => getMarkets({ data: { filter: "all", offset: 0 } }),
-  component: Home,
+  component: Markets,
 });
-
-function Home() {
-  const initial = Route.useLoaderData();
-  return (
-    <DeskShell>
-      <MarketBoard initial={initial} />
-    </DeskShell>
-  );
-}

@@ -2,57 +2,33 @@
 
 **Trade without monkey business.**
 
-Live XRPL DEX interface for discovering and trading tokens on the XRP Ledger mainnet.
+The original desk layout, with live mainnet quotes. Prices, names, and token icons come from [xrpl.to](https://xrpl.to). The app never holds a seed or a secret. Connecting a wallet does not move funds. Every trade is a separate approval in the wallet.
 
-## Live App
+## Live app
 
-👉 **[https://blue-jungle-xrpl-dex.grok.me/](https://blue-jungle-xrpl-dex.grok.me/)**
+[https://blue-jungle-xrpl-dex.grok.me/](https://blue-jungle-xrpl-dex.grok.me/)
 
-This repository is linked to the live deployment above.
+## Desk
 
-## Data Source Rule
+- Board with price, 24h change, market cap, liquidity, volume, and age
+- Trending, new, majors, verified, and mainnet
+- Search, token page, pools, ranks, and portfolio
+- Launch watch for new issuances
+- Wallet connect: Xaman, WalletConnect, Joey, Katz, GemWallet, and Crossmark
+- Buys and sells sign in the connected wallet, including the trust line on a first buy
+- Desk fee: none on a buy under 5 XRP, otherwise 0.18% capped at 4 XRP
 
-**Only use [xrpl.to](https://xrpl.to) for all token data.**
+## Icons and quotes
 
-Do not use any other sources for market quotes, token info, liquidity, volume, or related data. Those come exclusively from xrpl.to.
-
-**Images are the one exception.** If xrpl.to has no logo, the desk may load a token image from [First Ledger](https://firstledger.net). Nothing else is taken from First Ledger. Order: `https://s1.xrpl.to/token/{md5}`, then First Ledger (`image_ref` on `https://token-cdn.firstledger.net`), then a generated initials mark.
-
-## Features
-
-- Live market board with price, 24h change, market cap, liquidity, volume, and age
-- Filters: Trending, New, Majors, Verified, Mainnet, Pools, All
-- Search by ticker, issuer, or both
-- Launch watch for newly issued tokens
-- Wallet connection (non-custodial — you keep your keys)
-- Market and limit orders
-- Trustline management on first buy
-- Fee structure: 0% on trades under 5 XRP, then 0.18% capped at 4 XRP
-- Data sourced exclusively from xrpl.to
-
-## Links
-
-- **Whitepaper**: https://blue-jungle-xrpl-dex.grok.me/whitepaper
-- **Telegram**: https://t.me/jungledex
-- **Dev**: @Zolid_xrpl
-- **Project**: @blueybaboon
-
-## About
-
-XRPL Jungle Dex is a trading desk built for the XRP Ledger. The app does not hold keys or funds.
-
-Built with Grok App Builder. This repository documents the project and points to the live deployment.
+Quotes are read from `https://api.xrpl.to/v1`. Logos are loaded only from xrpl.to (`https://xrpl.to/api/proxy/api/thumb/{md5}`, or `GET /v1/thumb/{md5}` when `XRPL_TO_API_KEY` is set) and served from this app at `/icon/{issuer}/{currency}`. A missing image falls back to initials. No other image host is used.
 
 ## Environment
 
-Set these on the server. None of them are hardcoded, and none of the secrets are sent to the browser. See `agent.md` for how they are used.
+Optional. The desk runs without them.
 
-- `XAMAN_API_KEY`
-- `XAMAN_API_SECRET`
-- `COOKIE_SECRET` (at least 16 characters)
-- `WALLETCONNECT_PROJECT_ID`
-- `DESK_FEE_ADDRESS`
-- `XRPL_TO_API_KEY` (optional)
+- `XRPL_TO_API_KEY` — official xrpl.to image endpoint
+- `XAMAN_API_KEY` and `XAMAN_API_SECRET` — own Xaman sign-in. Without them, connect uses the shared Xaman QR path
+- `VITE_WALLETCONNECT_PROJECT_ID` or `VITE_REOWN_PROJECT_ID` — WalletConnect project id. A public Joey toolkit id is the fallback
 
 ---
 
