@@ -4,7 +4,7 @@ import { DeskShell } from "@/components/jungle/shell";
 import { getMarkets } from "@/lib/jungle/desk";
 
 export const Route = createFileRoute("/")({
-  loader: () => getMarkets({ data: { filter: "all", offset: 0 } }),
+  loader: () => getMarkets({ data: { filter: "trending", offset: 0 } }),
   component: Home,
 });
 
