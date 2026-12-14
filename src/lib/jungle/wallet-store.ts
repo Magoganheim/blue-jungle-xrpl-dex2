@@ -48,3 +48,29 @@ export const useDeskSearch = create<SearchState>((set) => ({
   q: "",
   setQ: (q) => set({ q }),
 }));
+
+type WatchState = {
+  md5s: string[];
+  launch: boolean;
+  toggle: (md5: string) => void;
+  setLaunch: (on: boolean) => void;
+};
+
+export const useWatchStore = create<WatchState>()(
+  persist(
+    (set) => ({
+      md5s: [],
+      launch: false,
+      toggle: (md5) =>
+        set((state) => ({
+          md5s: state.md5s.includes(md5) ? state.md5s.filter((item) => item !== md5) : [...state.md5s, md5],
+        })),
+      setLaunch: (launch) => set({ launch }),
+    }),
+    {
+      name: "jungle-watch",
+      storage: createJSONStorage(() => (typeof window === "undefined" ? memoryStorage : localStorage)),
+      partialize: (state) => ({ md5s: state.md5s, launch: state.launch }),
+    },
+  ),
+);

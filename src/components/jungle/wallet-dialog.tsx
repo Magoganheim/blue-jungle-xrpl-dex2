@@ -14,9 +14,11 @@ import {
 } from "@/lib/jungle/wallet-client";
 import { useWalletDialog, useWalletStore } from "@/lib/jungle/wallet-store";
 
-const WALLETS: { id: WalletProviderId; label: string; note: string }[] = [
-  { id: "xaman", label: "Xaman", note: "Phone signing. The user token stays in an encrypted cookie." },
-  { id: "joey", label: "Joey", note: "WalletConnect on XRPL mainnet." },
+const WALLETS: { id: WalletProviderId | "wc" | "katz"; label: string; note: string }[] = [
+  { id: "xaman", label: "Xaman", note: "QR sign-in. The user token stays in an encrypted cookie." },
+  { id: "wc", label: "WalletConnect", note: "Any WC wallet. The session stays in memory." },
+  { id: "joey", label: "Joey", note: "QR or extension." },
+  { id: "katz", label: "Katz", note: "Scan the QR code with Katz Wallet." },
   { id: "gemwallet", label: "GemWallet", note: "Browser extension." },
   { id: "crossmark", label: "Crossmark", note: "Browser extension." },
 ];
@@ -38,12 +40,12 @@ export function WalletDialog() {
   const clear = useWalletStore((state) => state.clear);
   const address = useWalletStore((state) => state.address);
   const config = useQuery({ queryKey: ["desk-config"], queryFn: () => getDeskConfig() });
-  const [busy, setBusy] = useState<WalletProviderId | null>(null);
+  const [busy, setBusy] = useState<WalletProviderId | "wc" | "katz" | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [xaman, setXaman] = useState<XamanPrompt | null>(null);
   const [joeyQr, setJoeyQr] = useState<string | null>(null);
 
-  async function connect(id: WalletProviderId) {
+  async function connect(id: WalletProviderId | "wc" | "katz") {
     setBusy(id);
     setMessage(null);
     setXaman(null);
@@ -60,7 +62,7 @@ export function WalletDialog() {
         setOpen(false);
         return;
       }
-      if (id === "joey") {
+      if (id === "joey" || id === "wc" || id === "katz") {
         const projectId = config.data?.walletConnectProjectId;
         if (!projectId) throw new Error(DESK_MESSAGES.unconfigured);
         const { uri, done } = await connectJoey(projectId);
@@ -84,11 +86,11 @@ export function WalletDialog() {
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-bg/80" />
-        <Dialog.Content className="canopy glow-card fixed top-1/2 left-1/2 z-50 max-h-[85vh] w-[min(100%-2rem,28rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-desk border border-accent/40 p-5">
-          <Dialog.Title className="font-display text-3xl leading-none">Connect</Dialog.Title>
-          <Dialog.Description className="mt-2 text-sm leading-relaxed text-muted">
-            Xaman and Joey sign on XRPL mainnet. This desk never sees your secret.
+        <Dialog.Overlay className="fixed inset-0 z-40 bg-navy/80" />
+        <Dialog.Content className="fixed top-1/2 left-1/2 z-50 max-h-[85vh] w-[min(100%-2rem,28rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-line bg-paper p-5">
+          <Dialog.Title className="text-2xl font-semibold">Connect</Dialog.Title>
+          <Dialog.Description className="mt-2 text-sm leading-relaxed text-mist">
+            Xaman, Joey, Katz, and WalletConnect sign on XRPL mainnet. This desk never sees your secret.
           </Dialog.Description>
           {address ? (
             <p className="mt-4 text-sm text-fg">
@@ -99,14 +101,16 @@ export function WalletDialog() {
             {WALLETS.map((wallet) => {
               const unavailable =
                 (wallet.id === "xaman" && config.data && !config.data.xamanConfigured) ||
-                (wallet.id === "joey" && config.data && !config.data.walletConnectProjectId);
+                ((wallet.id === "joey" || wallet.id === "wc" || wallet.id === "katz") &&
+                  config.data &&
+                  !config.data.walletConnectProjectId);
               return (
                 <li key={wallet.id}>
                   <button
                     type="button"
                     disabled={busy != null || unavailable}
                     onClick={() => void connect(wallet.id)}
-                    className={`flex min-h-11 w-full items-center justify-between gap-3 rounded-desk border bg-bg px-3 py-2 text-left motion-safe:transition-colors hover:border-accent disabled:opacity-50 ${wallet.id === "xaman" || wallet.id === "joey" ? "border-accent/50" : "border-border"}`}
+                    className="flex min-h-11 w-full items-center justify-between gap-3 border border-line bg-canvas px-3 py-2 text-left hover:border-azure disabled:opacity-50"
                   >
                     <span>
                       <span className="block text-sm font-medium">{wallet.label}</span>
