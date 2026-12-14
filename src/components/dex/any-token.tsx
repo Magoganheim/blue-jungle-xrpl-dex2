@@ -144,12 +144,12 @@ function TokenAge({ symbol, issuer }: { symbol: string; issuer: string }) {
 function FreshLaunches() {
   const version = useMarket().version;
   const rows = allTokens()
-    .filter((token) => token.live && token.born != null && Date.now() - token.born < 6 * 60 * 60 * 1000)
+    .filter((token) => token.live && token.born != null && Date.now() - token.born < 24 * 60 * 60 * 1000)
     .sort((a, b) => (b.born ?? 0) - (a.born ?? 0))
     .slice(0, 8);
   void version;
   if (!rows.length) {
-    return <p className="mt-3 text-xs text-mist">Watching the ledger. Every new XRP pool shows up here as soon as it validates.</p>;
+    return <p className="mt-3 text-xs text-mist">Watching the ledger. A new token from the last 24 hours shows up here as soon as it is issued.</p>;
   }
   return (
     <ul className="mt-3 divide-y divide-line border-t border-line">

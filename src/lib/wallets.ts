@@ -212,7 +212,7 @@ async function submitPrepared(
   }
   if (provider === "xaman") {
     const hashes: string[] = [];
-    for (const tx of prepared) hashes.push(await submitXaman(from, tx, live));
+    for (const tx of prepared) hashes.push(await submitXaman(from, tx));
     return hashes;
   }
   if (provider === "katz" || provider === "wc") {
@@ -245,7 +245,7 @@ export async function submitConnected(
   const live = await linkedSession(session);
   if (provider === "gem") return submitGem(txJson);
   if (provider === "crossmark") return submitCrossmark(txJson);
-  if (provider === "xaman") return submitXaman(from, txJson, live);
+  if (provider === "xaman") return submitXaman(from, txJson);
   if (provider === "katz" || provider === "wc") {
     const wc = await import("@/lib/joey-wc");
     return wc.signJoeyQr(from, txJson, live?.topic, provider);
@@ -309,20 +309,16 @@ async function submitCrossmark(tx: { TransactionType: string } & Record<string, 
 async function submitXaman(
   from: string,
   tx: { TransactionType: string } & Record<string, unknown>,
-  session?: WalletSession,
 ) {
-  if (!session?.appId) throw new Error("Reconnect Xaman from the connect dialog, then try again.");
   const before = await latestOwnTx({ data: { account: from, type: tx.TransactionType } });
-  const pushed = await pushXamanTx({
-    data: { txJson: JSON.stringify(tx), appId: session.appId, userToken: session.userToken ?? "" },
-  });
+  const pushed = await pushXamanTx({ data: { txJson: JSON.stringify(tx) } });
   const url = pushed.url || `https://xumm.app/sign/${pushed.uuid}`;
   window.dispatchEvent(new CustomEvent("jungle-wallet", { detail: { name: "Xaman", url } }));
   try {
   let signed = false;
   let signedHash = "";
   for (let i = 0; i < 90; i++) {
-    const done = await xamanTxDone({ data: { uuid: pushed.uuid, appId: session.appId } });
+    const done = await xamanTxDone({ data: { uuid: pushed.uuid } });
     if (done.rejected) throw new Error("Xaman declined the transaction.");
     if (done.ok) {
       signed = true;

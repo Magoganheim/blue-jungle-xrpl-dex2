@@ -3,9 +3,10 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import { useDesk } from "@/lib/desk";
-import { tokenIconSrc } from "@/components/dex/bits";
+import { tokenIconSrc, SlipControl } from "@/components/dex/bits";
 import { formatAmt, shortAddr } from "@/lib/format";
-import { findTokenPool, tokenPools, type LpPool } from "@/lib/pools";
+import { slipKeep } from "@/lib/fees";
+import { ammSwapOut, findTokenPool, quotePoolPath, tokenPools, type LpPool, type PoolPathStep } from "@/lib/pools";
 import { allTokens } from "@/lib/market";
 import { refreshHoldings, useWalletAssets } from "@/lib/wallet-assets";
 import { submitConnectedList } from "@/lib/wallets";
@@ -15,7 +16,7 @@ const TF_WITHDRAW_ALL = 0x00020000;
 const TF_SINGLE = 0x00080000;
 const TF_TWO = 0x00100000;
 
-type Mode = "deposit" | "withdraw" | "vote";
+type Mode = "swap" | "deposit" | "withdraw" | "vote";
 
 export function PoolBoard() {
   const [pools, setPools] = useState<LpPool[]>([]);
@@ -191,7 +192,11 @@ function PoolDesk({ pool }: { pool: LpPool }) {
   const linked = useDesk((s) => s.linked);
   const setSignIn = useDesk((s) => s.setSignIn);
   const assets = useWalletAssets();
-  const [mode, setMode] = useState<Mode>("deposit");
+  const [mode, setMode] = useState<Mode>("swap");
+  const [paySide, setPaySide] = useState<1 | 2>(1);
+  const [slipPct, setSlipPct] = useState(2);
+  const [bookOnly, setBookOnly] = useState(false);
+  const [paths, setPaths] = useState<PoolPathStep[][]>([]);
   const [amount, setAmount] = useState("");
   const [single, setSingle] = useState<"1" | "2">("1");
   const [both, setBoth] = useState(true);
@@ -201,8 +206,53 @@ function PoolDesk({ pool }: { pool: LpPool }) {
   const lp = live
     ? assets.lines.find((line) => line.issuer === pool.account && (!pool.lpCurrency || line.currency === pool.lpCurrency.toUpperCase()))
     : undefined;
+  const pay = paySide === 1 ? { currency: pool.c1, issuer: pool.i1, name: pool.n1, reserve: pool.amt1 } : { currency: pool.c2, issuer: pool.i2, name: pool.n2, reserve: pool.amt2 };
+  const recv = paySide === 1 ? { currency: pool.c2, issuer: pool.i2, name: pool.n2, reserve: pool.amt2 } : { currency: pool.c1, issuer: pool.i1, name: pool.n1, reserve: pool.amt1 };
+  const spendN = Number(amount);
+  const quote = ammSwapOut(pay.reserve, recv.reserve, spendN, pool.feeUnits);
+  const heldPay = balanceOf(live, assets, pay.currency, pay.issuer, assets.xrp);
 
-  async function send(tx: { TransactionType: string } & Record<string, unknown>, done: string) {
+  useEffect(() => {
+    if (!linked || !(quote.out > 0)) {
+      setPaths([]);
+      setBookOnly(false);
+      return;
+    }
+    let on = true;
+    const timer = setTimeout(() => {
+      void quotePoolPath({
+        data: {
+          account: linked.address,
+          amm: pool.account,
+          payCurrency: pay.currency,
+          payIssuer: pay.issuer,
+          receive: amountText(quote.out),
+          receiveCurrency: recv.currency,
+          receiveIssuer: recv.issuer,
+        },
+      })
+        .then((row) => {
+          if (!on) return;
+          setPaths(row.paths);
+          setBookOnly(row.bookOnly);
+        })
+        .catch(() => {
+          if (!on) return;
+          setPaths([]);
+          setBookOnly(false);
+        });
+    }, 400);
+    return () => {
+      on = false;
+      clearTimeout(timer);
+    };
+  }, [linked, pool.account, pay.currency, pay.issuer, recv.currency, recv.issuer, quote.out]);
+
+  async function send(
+    tx: ({ TransactionType: string } & Record<string, unknown>) | Array<{ TransactionType: string } & Record<string, unknown>>,
+    done: string,
+  ) {
+    const steps = Array.isArray(tx) ? tx : [tx];
     if (!linked) {
       setSignIn(true);
       return;
@@ -210,7 +260,7 @@ function PoolDesk({ pool }: { pool: LpPool }) {
     setBusy(true);
     try {
       toast("Open your wallet and approve this pool transaction.");
-      await submitConnectedList(linked.provider, linked.address, [tx], {
+      await submitConnectedList(linked.provider, linked.address, steps, {
         userToken: linked.userToken,
         appId: linked.appId,
         topic: linked.topic,
@@ -222,6 +272,46 @@ function PoolDesk({ pool }: { pool: LpPool }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  function swap() {
+    if (!(spendN > 0)) {
+      toast.error("Enter an amount.");
+      return;
+    }
+    if (!(quote.out > 0)) {
+      toast.error("This pool cannot quote that size.");
+      return;
+    }
+    if (live && spendN > heldPay + 1e-8) {
+      toast.error(`This wallet holds ${formatAmt(heldPay)} ${pay.name}.`);
+      return;
+    }
+    const minOut = quote.out * slipKeep(slipPct);
+    if (!(minOut > 0)) {
+      toast.error("That amount is too small to swap.");
+      return;
+    }
+    const route = paths.length ? paths : [ammHop(pool.account, recv.currency, recv.issuer)];
+    const tx = {
+      TransactionType: "Payment",
+      Account: linked?.address,
+      Destination: linked?.address,
+      Amount: amountOf(recv.currency, recv.issuer, minOut),
+      SendMax: amountOf(pay.currency, pay.issuer, spendN),
+      Paths: route,
+    };
+    const steps: Array<{ TransactionType: string } & Record<string, unknown>> = [];
+    if (live && recv.currency !== "XRP" && !hasLine(live, assets, recv.currency, recv.issuer)) {
+      steps.push({
+        TransactionType: "TrustSet",
+        Account: linked?.address,
+        Flags: 131072,
+        LimitAmount: { currency: recv.currency, issuer: recv.issuer, value: "1000000000000000" },
+      });
+    }
+    steps.push(tx);
+    void send(steps, "Swap is in your wallet.");
   }
 
   function deposit() {
@@ -322,11 +412,12 @@ function PoolDesk({ pool }: { pool: LpPool }) {
   return (
     <div className="border-t border-line bg-canvas px-3 py-3">
       <p className="text-xs text-mist">
-        You hold {lp ? formatAmt(lp.balance) : "0"} LP. Deposit, withdraw, and the fee vote each need your approval. No desk fee on these.
+        You hold {lp ? formatAmt(lp.balance) : "0"} LP. Swap, deposit, withdraw, and the fee vote each need your approval. No desk fee. The pool keeps its own trading fee.
       </p>
-      <div className="mt-3 grid grid-cols-3 gap-1">
+      <div className="mt-3 grid grid-cols-4 gap-1">
         {(
           [
+            ["swap", "Swap"],
             ["deposit", "Deposit"],
             ["withdraw", "Withdraw"],
             ["vote", "Vote"],
@@ -342,7 +433,46 @@ function PoolDesk({ pool }: { pool: LpPool }) {
           </button>
         ))}
       </div>
-      {mode === "vote" ? (
+      {mode === "swap" ? (
+        <>
+          <div className="mt-3 grid grid-cols-2 gap-1">
+            <button type="button" onClick={() => setPaySide(1)} className={cn("h-8 text-xs font-semibold", paySide === 1 ? "bg-azure text-ink" : "bg-ice text-mist")}>
+              Pay {pool.n1}
+            </button>
+            <button type="button" onClick={() => setPaySide(2)} className={cn("h-8 text-xs font-semibold", paySide === 2 ? "bg-azure text-ink" : "bg-ice text-mist")}>
+              Pay {pool.n2}
+            </button>
+          </div>
+          <label className="mt-3 block text-xs text-mist">
+            Send {pay.name}
+            {live ? <span className="float-right">Balance {formatAmt(heldPay)}</span> : null}
+            <input
+              inputMode="decimal"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ""))}
+              className="num mt-1 h-11 w-full border border-line bg-paper px-3 text-base outline-none focus:border-azure"
+            />
+          </label>
+          <div className="mt-3 border border-line bg-paper px-3 py-2 text-xs text-mist">
+            <div className="flex items-center justify-between">
+              <span>Receive</span>
+              <span className="num text-sm font-semibold text-ink">{quote.out > 0 ? `${formatAmt(quote.out)} ${recv.name}` : "—"}</span>
+            </div>
+            {quote.out > 0 ? (
+              <>
+                <p className="mt-1">1 {recv.name} = {formatAmt(quote.rate)} {pay.name}</p>
+                <p className="mt-2">Slippage tolerance {Number.isInteger(slipPct) ? slipPct : slipPct.toFixed(1)}%</p>
+                <p>Minimum received {formatAmt(quote.out * slipKeep(slipPct))} {recv.name}</p>
+                <p>From order book {formatAmt(bookOnly ? quote.out : 0)} {recv.name}</p>
+                <p>From AMM pool {formatAmt(bookOnly ? 0 : quote.out)} {recv.name}</p>
+                <p>Price impact {(quote.impact * 100).toFixed(2)}%</p>
+                <p>AMM pool fee {formatAmt(quote.feePaid)} {pay.name}</p>
+              </>
+            ) : null}
+          </div>
+          <SlipControl pct={slipPct} onChange={setSlipPct} />
+        </>
+      ) : mode === "vote" ? (
         <label className="mt-3 block text-xs text-mist">
           Trading fee, percent (max 1)
           <input
@@ -394,15 +524,42 @@ function PoolDesk({ pool }: { pool: LpPool }) {
         className="mt-3 w-full"
         disabled={busy}
         onClick={() => {
-          if (mode === "deposit") deposit();
+          if (mode === "swap") swap();
+          else if (mode === "deposit") deposit();
           else if (mode === "withdraw") withdraw();
           else vote();
         }}
       >
-        {busy ? "Waiting for your wallet…" : !linked ? "Connect wallet" : mode === "deposit" ? "Sign deposit" : mode === "withdraw" ? "Sign withdrawal" : "Sign vote"}
+        {busy ? "Waiting for your wallet…" : !linked ? "Connect wallet" : mode === "swap" ? "Sign swap" : mode === "deposit" ? "Sign deposit" : mode === "withdraw" ? "Sign withdrawal" : "Sign vote"}
       </Button>
     </div>
   );
+}
+
+function ammHop(account: string, currency: string, issuer: string) {
+  return currency === "XRP" ? [{ account, currency: "XRP" }] : [{ account, currency, issuer }];
+}
+
+function balanceOf(
+  live: boolean,
+  assets: { xrp: number; lines: { currency: string; issuer: string; balance: number }[] },
+  currency: string,
+  issuer: string,
+  xrp: number,
+) {
+  if (!live) return 0;
+  if (currency === "XRP") return xrp;
+  return assets.lines.find((line) => line.currency === currency.toUpperCase() && line.issuer === issuer)?.balance ?? 0;
+}
+
+function hasLine(
+  live: boolean,
+  assets: { lines: { currency: string; issuer: string }[] },
+  currency: string,
+  issuer: string,
+) {
+  if (!live) return false;
+  return assets.lines.some((line) => line.currency === currency.toUpperCase() && line.issuer === issuer);
 }
 
 function asset(currency: string, issuer: string) {

@@ -2,6 +2,7 @@ import { BadgeCheck, Star } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 import { useDesk } from "@/lib/desk";
+import { clampSlipPct } from "@/lib/fees";
 import { agoLabel, formatPct, formatUsd, pctClass, shortAddr } from "@/lib/format";
 import { getMeta, useMarket } from "@/lib/market";
 import { previewPathPrefix } from "@/lib/preview-path-prefix";
@@ -18,6 +19,64 @@ export function Mark({ className }: { className?: string }) {
 
 export function Wordmark() {
   return <span className="text-sm font-semibold leading-tight tracking-tight">XRPL Jungle Dex</span>;
+}
+
+const SLIP_PRESETS = [0.5, 1, 2, 5] as const;
+
+export function SlipControl({ pct, onChange }: { pct: number; onChange: (pct: number) => void }) {
+  const [draft, setDraft] = useState("");
+  const custom = draft !== "";
+  return (
+    <div className="mt-3">
+      <div className="flex items-center justify-between text-xs text-mist">
+        <span>Max slippage</span>
+        <span className="num font-semibold text-ink">{formatSlip(pct)}%</span>
+      </div>
+      <div className="mt-2 flex gap-2">
+        {SLIP_PRESETS.map((n) => (
+          <button
+            key={n}
+            type="button"
+            onClick={() => {
+              setDraft("");
+              onChange(n);
+            }}
+            className={cn("h-8 flex-1 rounded-full text-xs font-semibold", !custom && pct === n ? "bg-azure text-canvas" : "bg-ice text-azure")}
+          >
+            {n}%
+          </button>
+        ))}
+        <input
+          inputMode="decimal"
+          aria-label="Custom slippage percent"
+          value={draft}
+          placeholder="Custom"
+          onChange={(e) => {
+            const next = e.target.value.replace(/[^0-9.]/g, "");
+            const clean = next.split(".").length > 2 ? draft : next;
+            setDraft(clean);
+            const n = Number(clean);
+            if (clean !== "" && clean !== "." && Number.isFinite(n) && n > 0) onChange(clampSlipPct(n));
+          }}
+          onBlur={() => {
+            if (!draft || draft === ".") {
+              setDraft("");
+              return;
+            }
+            const n = clampSlipPct(Number(draft));
+            onChange(n);
+            setDraft((SLIP_PRESETS as readonly number[]).includes(n) ? "" : String(n));
+          }}
+          className="num h-8 w-16 shrink-0 rounded-full border border-line bg-canvas px-2 text-center text-xs outline-none focus:border-azure"
+        />
+      </div>
+    </div>
+  );
+}
+
+function formatSlip(pct: number) {
+  const n = clampSlipPct(pct);
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
 }
 
 export function tokenIconSrc(issuer: string, currency: string) {

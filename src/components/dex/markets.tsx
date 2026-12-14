@@ -9,11 +9,12 @@ import { cn } from "@/lib/cn";
 import { useDesk } from "@/lib/desk";
 import { ageLabel, formatCompactUsd, tokenAge } from "@/lib/format";
 import { allTokens, useMarket, type TokenMeta } from "@/lib/market";
+import { previewPathPrefix } from "@/lib/preview-path-prefix";
 import { useSpark } from "@/lib/prints";
 import { PoolBoard } from "@/components/dex/pools";
 
 type View = "board" | "watch" | "wire";
-type Chip = "trending" | "new" | "majors" | "verified" | "mainnet" | "pools" | "all";
+type Chip = "trending" | "new" | "majors" | "verified" | "pools" | "all";
 type SortKey = "token" | "price" | "change" | "mcap" | "liq" | "volume" | "age";
 
 const SORTS: { key: SortKey; label: string; dir: 1 | -1 }[] = [
@@ -27,7 +28,6 @@ const CHIPS: { id: Chip; label: string }[] = [
   { id: "new", label: "New" },
   { id: "majors", label: "Majors" },
   { id: "verified", label: "Verified" },
-  { id: "mainnet", label: "Mainnet" },
   { id: "pools", label: "Pools" },
   { id: "all", label: "All" },
 ];
@@ -58,11 +58,9 @@ export function Markets() {
     } else if (chip === "trending") {
       list = list.filter((t) => t.volume24hUsd > 0);
     } else if (chip === "new") {
-      list = list.filter((t) => t.ageHours >= 0 && t.ageHours < 24 * 21);
+      list = list.filter((t) => t.ageHours >= 0 && t.ageHours < 24);
     } else if (chip === "majors") {
       list = list.filter((t) => t.major);
-    } else if (chip === "mainnet") {
-      list = list.filter((t) => t.live);
     } else if (chip === "verified") {
       list = list.filter((t) => t.verified);
     }
@@ -109,6 +107,10 @@ export function Markets() {
             <a href="https://xrpl.to" className="text-azure" target="_blank" rel="noreferrer">
               Data by xrpl.to
             </a>
+            {" · "}
+            <a href={projectZipHref()} className="text-azure" download>
+              Download project zip
+            </a>
           </p>
         </div>
         <div className="flex gap-1 overflow-x-auto">
@@ -154,7 +156,7 @@ export function Markets() {
           ))}
         </div>
       )}
-      {(view === "watch" || (view === "board" && chip !== "pools")) && (
+      {(view === "watch" || (view === "board" && chip !== "pools" && chip !== "trending")) && (
         <div className="mt-2 flex gap-1 overflow-x-auto">
           {SORTS.map((s) => (
             <button
@@ -177,6 +179,8 @@ export function Markets() {
         </div>
       ) : view === "board" && chip === "pools" ? (
         <PoolBoard />
+      ) : view === "board" && chip === "trending" ? (
+        <TrendingTape />
       ) : snap.quotedAt === 0 && rows.length === 0 ? (
         <p className="mt-4 border border-line bg-paper px-4 py-10 text-center text-sm text-mist">
           Pulling live market cap, liquidity, and volume…
@@ -191,7 +195,7 @@ export function Markets() {
             <span className="px-2 py-2 text-right">24h</span>
             <span className="px-2 py-2 text-right">Market cap</span>
             <span className="px-2 py-2 text-right">Liquidity</span>
-            <span className="px-2 py-2 text-right">Volume</span>
+            <span className="px-2 py-2 text-right">24h volume</span>
             <span />
           </div>
           <ul>
@@ -203,6 +207,71 @@ export function Markets() {
           </ul>
         </div>
       )}
+    </div>
+  );
+}
+
+function projectZipHref() {
+  if (typeof window === "undefined") return "/blue-jungle-xrpl-dex.zip";
+  const prefix = previewPathPrefix(window.location.hostname, window.location.pathname);
+  return `${prefix ?? ""}/blue-jungle-xrpl-dex.zip`;
+}
+
+function TrendingTape() {
+  const snap = useMarket();
+  const tokens = useMemo(() => {
+    return allTokens()
+      .filter((t) => t.live)
+      .map((t) => {
+        const q = snap.quotes[t.symbol];
+        return {
+          symbol: t.symbol,
+          priceUsd: q?.priceUsd ?? t.priceUsd,
+          change24h: q?.change24h ?? t.change24h,
+          volume24hUsd: q?.volume24hUsd ?? t.volume24hUsd,
+          mcapUsd: q?.mcapUsd ?? t.mcapUsd,
+          liquidityUsd: q?.liquidityUsd ?? t.liquidityUsd,
+        };
+      })
+      .sort((a, b) => b.volume24hUsd - a.volume24hUsd || b.mcapUsd - a.mcapUsd || b.liquidityUsd - a.liquidityUsd)
+      .slice(0, 16);
+  }, [snap]);
+  if (!tokens.length) return <p className="mt-4 border border-line bg-paper px-4 py-10 text-center text-sm text-mist">Pulling top trending…</p>;
+  let row = tokens;
+  while (row.length < 8) row = [...row, ...tokens];
+  const loop = [...row, ...row];
+  return (
+    <div className="mt-4 flex items-stretch overflow-hidden border border-line bg-paper">
+      <div className="z-10 flex shrink-0 items-center border-r border-line bg-ice px-3 text-xs font-semibold text-azure">
+        Top trending
+      </div>
+      <div className="trend-tape min-w-0 flex-1">
+        <div className="trend-track flex w-max">
+          {loop.map((token, index) => {
+            const copy = index >= row.length;
+            return (
+              <Link
+                key={`${token.symbol}-${index}`}
+                to="/token/$symbol"
+                params={{ symbol: token.symbol }}
+                tabIndex={copy ? -1 : undefined}
+                aria-hidden={copy || undefined}
+                className="flex w-40 shrink-0 flex-col gap-1.5 border-r border-line px-3 py-3 hover:bg-ice sm:w-48"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <TokenMark symbol={token.symbol} className="size-8 text-[10px]" />
+                  <span className="truncate text-sm font-semibold">{token.symbol}</span>
+                </span>
+                <Usd n={token.priceUsd} blur={false} className="text-sm" />
+                <span className="flex items-center justify-between gap-2">
+                  <Pct n={token.change24h} className="text-xs" />
+                  <span className="num truncate text-2xs text-faint">{formatCompactUsd(token.volume24hUsd)} 24h</span>
+                </span>
+              </Link>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }
@@ -220,7 +289,7 @@ function Slip({ token }: { token: TokenMeta & { priceUsd: number; change24h: num
             {token.verified ? <span className="shrink-0 text-2xs font-medium tracking-brand text-azure">VERIFIED</span> : null}
           </span>
           <span className="num mt-0.5 block truncate text-2xs text-mist md:hidden">
-            {formatCompactUsd(token.mcapUsd)} mcap · {formatCompactUsd(token.liquidityUsd)} liq · {formatCompactUsd(token.volume24hUsd)} vol
+            {formatCompactUsd(token.mcapUsd)} mcap · {formatCompactUsd(token.liquidityUsd)} liq · {formatCompactUsd(token.volume24hUsd)} 24h
           </span>
         </span>
         {token.live ? <RowSpark symbol={token.symbol} /> : null}
@@ -264,8 +333,8 @@ function freshAge(born: number) {
 }
 
 function Empty({ view, chip, onBrowse }: { view: View; chip: Chip; onBrowse: () => void }) {
-  const title = view === "watch" ? "Nothing starred" : chip === "new" ? "No new names this week" : "Nothing in this cut";
-  const reason = view === "watch" ? "Star a token and it stays on the watch cut." : "Try another cut.";
+  const title = view === "watch" ? "Nothing starred" : chip === "new" ? "No new names in the last 24 hours" : "Nothing in this cut";
+  const reason = view === "watch" ? "Star a token and it stays on the watch cut." : chip === "new" ? "A project issued in the last day, or a new pool, will land here." : "Try another cut.";
   return (
     <div className="px-6 py-12 text-center">
       <p className="font-semibold">{title}</p>

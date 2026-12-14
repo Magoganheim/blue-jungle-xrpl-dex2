@@ -1,0 +1,1000 @@
+        await tx.exec(migrations[path]);
+        await tx.query("insert into _migrations (name) values ($1)", [name]);
+      });
+    }
+  };
+  const pass = (globalRef.__pgliteMigrateChain__ ?? Promise.resolve())
+    .catch(() => undefined) // an earlier failed pass must not wedge the chain
+    .then(migrate);
+  globalRef.__pgliteMigrateChain__ = pass;
+  await pass;
+
+  return toSql(async <T>(text: string, params: unknown[]) => {
+    const result = await pg.query<T>(text, params);
+    return result.rows;
+  });
+}
+
+let sqlPromise: Promise<Sql> | null = null;
+
+async function createSql(): Promise<Sql> {
+  if (typeof window !== "undefined") {
+    throw new Error(
+      "@/lib/db is server-only — call getSql() from a createServerFn handler " +
+        "or a server route loader, never from client code.",
+    );
+  }
+  return dbSource === "neon" ? createNeonSql() : createPgliteSql();
+}
+
+/**
+ * Get the shared, **server-only** SQL client. Neon when `DATABASE_URL` is set,
+ * otherwise the local PGLite fallback. Memoized — safe to call per request.
+ *
+ * Schema comes from `migrations/*.sql`, auto-applied before the first query on
+ * both backends — define tables there, never inline in server functions.
+ */
+export function getSql(): Promise<Sql> {
+  sqlPromise ??= createSql().catch((err) => {
+    sqlPromise = null; // don't memoize failures — let the next call retry
+    throw err;
+  });
+  return sqlPromise;
+}
+
+/**
+ * The shared PGLite instance (preview only), with `migrations/*.sql` applied.
+ * Lets Better Auth persist to the SAME embedded DB as app data in preview (via a
+ * Kysely dialect). Throws when `DATABASE_URL` is set (that path uses Neon).
+ */
+export async function getPglite(): Promise<import("@electric-sql/pglite").PGlite> {
+  if (dbSource !== "pglite") {
+    throw new Error("getPglite() is only available on the PGLite fallback (no DATABASE_URL)");
+  }
+  await getSql();
+  const pg = await globalRef.__pgliteInstance__;
+  if (!pg) throw new Error("PGLite instance failed to initialize");
+  return pg;
+}
+
+/**
+ * Finish DB bootstrap before the server handles traffic.
+ *
+ * - **PGLite** (preview / no `DATABASE_URL`): open the in-memory DB and apply
+ *   `migrations/*.sql`. Idempotent — concurrent callers share one promise.
+ * - **Neon**: no-op (pool is created lazily on first query).
+ *
+ * Vite `configureServer` awaits this at dev startup; production imports of this
+ * module kick it off immediately (see bottom of file).
+ */
+export function ensureDbReady(): Promise<void> {
+  if (dbSource !== "pglite") return Promise.resolve();
+  return getSql().then(() => undefined);
+}
+
+// Server-only eager start: kick PGLite bootstrap as soon as this module loads in
+// Node. Client bundles never hit this path (`getSql` throws in the browser).
+const globalBoot = globalThis as typeof globalThis & {
+  __pgBootstrapPromise__?: Promise<void>;
+};
+if (typeof window === "undefined" && dbSource === "pglite") {
+  globalBoot.__pgBootstrapPromise__ ??= ensureDbReady().catch((err) => {
+    globalBoot.__pgBootstrapPromise__ = undefined;
+    console.error("[db] PGLite bootstrap failed:", err);
+    throw err;
+  });
+}
+</code></pre>
+</section>
+<section data-file="src/lib/desk.ts">
+<h2>src/lib/desk.ts</h2>
+<pre><code>import { create } from "zustand";
+import { persist } from "zustand/middleware";
+import { pushTape, rAddress, hash } from "@/lib/market";
+import { feeDueNow, orderFeeXrp } from "@/lib/fees";
+import type { WalletKind, WalletSession } from "@/lib/wallets";
+
+export const FEE = 0.000012;
+export const LINE = 0.2;
+export const BASE_RESERVE = 1;
+export const START_XRP = 2500;
+
+export type Order = {
+  id: string;
+  symbol: string;
+  side: "buy" | "sell";
+  tokenAmount: number;
+  escrowXrp: number;
+  limitXrp: number;
+  ts: number;
+  awaitingFee?: boolean;
+};
+
+export type Fill = {
+  id: string;
+  symbol: string;
+  side: "buy" | "sell";
+  tokenAmount: number;
+  xrpAmount: number;
+  priceXrp: number;
+  mode: "market" | "limit";
+  ts: number;
+};
+
+export type Holding = { amount: number; costXrp: number };
+
+type Wallet = { address: string; xrp: number; reserve: number };
+
+type PlaceInput = {
+  symbol: string;
+  side: "buy" | "sell";
+  mode: "market" | "limit";
+  spend: number;
+  execPrice: number;
+  limitXrp: number;
+  marketPrice: number;
+  deskFee: number;
+  feeHash?: string;
+};
+
+export type PlaceResult = { ok: true; fill?: Fill } | { ok: false; error: string };
+
+type Persisted = {
+  wallet: Wallet | null;
+  trust: string[];
+  holdings: Record<string, Holding>;
+  orders: Order[];
+  fills: Fill[];
+  watch: string[];
+  follows: string[];
+  likes: string[];
+  replies: { id: string; postId: string; text: string; ts: number }[];
+  blur: boolean;
+  launchWatch: boolean;
+  deposits: { id: string; amount: number; ts: number; label: string }[];
+  linked: ({ provider: WalletKind; address: string } & WalletSession) | null;
+  paidFees: string[];
+};
+
+type Desk = Persisted & {
+  hydrated: boolean;
+  signInOpen: boolean;
+  depositOpen: boolean;
+  searchOpen: boolean;
+  setSignIn: (v: boolean) => void;
+  setDeposit: (v: boolean) => void;
+  setSearch: (v: boolean) => void;
+  createWallet: () => void;
+  linkWallet: (provider: WalletKind, address: string, session?: WalletSession) => void;
+  signOut: () => void;
+  deposit: (amount: number) => void;
+  toggleWatch: (symbol: string) => void;
+  toggleFollow: (handle: string) => void;
+  toggleLike: (id: string) => void;
+  toggleBlur: () => void;
+  setLaunchWatch: (on: boolean) => void;
+  addReply: (postId: string, text: string) => void;
+  place: (input: PlaceInput) => PlaceResult;
+  settle: (id: string, feeHash: string) => PlaceResult;
+  cancel: (id: string) => void;
+  match: (prices: Record<string, number>) => { symbol: string; side: "buy" | "sell"; feeXrp: number }[];
+};
+
+function uid() {
+  return Math.random().toString(36).slice(2, 10);
+}
+
+function forgetXaman() {
+  void import("@/lib/qr-connect")
+    .then((mod) => mod.closeXamanSession({ data: {} }))
+    .catch(() => undefined);
+}
+
+function ensureLine(state: Persisted, symbol: string): { ok: true; next: Persisted } | { ok: false; error: string } {
+  if (state.trust.includes(symbol) || !state.wallet) return { ok: true, next: state };
+  if (state.wallet.xrp < LINE) {
+    return { ok: false, error: "Not enough XRP for the 0.2 XRP token approval." };
+  }
+  return {
+    ok: true,
+    next: {
+      ...state,
+      trust: [...state.trust, symbol],
+      wallet: { ...state.wallet, xrp: state.wallet.xrp - LINE, reserve: state.wallet.reserve + LINE },
+    },
+  };
+}
+
+function maybeDropLine(state: Persisted, symbol: string): Persisted {
+  const held = state.holdings[symbol]?.amount ?? 0;
+  const working = state.orders.some((o) => o.symbol === symbol);
+  if (held > 1e-8 || working || !state.trust.includes(symbol) || !state.wallet) return state;
+  return {
+    ...state,
+    trust: state.trust.filter((s) => s !== symbol),
+    wallet: { ...state.wallet, xrp: state.wallet.xrp + LINE, reserve: Math.max(BASE_RESERVE, state.wallet.reserve - LINE) },
+  };
+}
+
+function addHolding(holdings: Record<string, Holding>, symbol: string, amount: number, costXrp: number) {
+  const prev = holdings[symbol] ?? { amount: 0, costXrp: 0 };
+  return { ...holdings, [symbol]: { amount: prev.amount + amount, costXrp: prev.costXrp + costXrp } };
+}
+
+export const useDesk = create<Desk>()(
+  persist(
+    (set, get) => ({
+      wallet: null,
+      trust: [],
+      holdings: {},
+      orders: [],
+      fills: [],
+      watch: [],
+      follows: [],
+      likes: [],
+      replies: [],
+      blur: false,
+      launchWatch: false,
+      deposits: [],
+      linked: null,
+      paidFees: [],
+      hydrated: false,
+      signInOpen: false,
+      depositOpen: false,
+      searchOpen: false,
+      setSignIn: (v) => set({ signInOpen: v }),
+      setDeposit: (v) => set({ depositOpen: v }),
+      setSearch: (v) => set({ searchOpen: v }),
+      createWallet: () => {
+        if (get().wallet) return;
+        const address = rAddress(hash(`azure-${Date.now()}-${Math.random()}`));
+        const ts = Date.now();
+        set({
+          wallet: { address, xrp: START_XRP - BASE_RESERVE, reserve: BASE_RESERVE },
+          trust: [],
+          holdings: {},
+          orders: [],
+          fills: [],
+          deposits: [{ id: uid(), amount: START_XRP, ts, label: "Activation" }],
+          signInOpen: false,
+        });
+      },
+      linkWallet: (provider, address, session) => {
+        const cur = get();
+        const linked = {
+          provider,
+          address,
+          appId: session?.appId,
+          topic: session?.topic,
+        };
+        if (!cur.wallet) {
+          set({
+            wallet: { address, xrp: 0, reserve: 0 },
+            deposits: [],
+            linked,
+            signInOpen: false,
+          });
+        } else {
+          set({
+            wallet: { ...cur.wallet, address, xrp: 0, reserve: 0 },
+            deposits: cur.deposits.filter((row) => row.label !== "Activation"),
+            linked,
+            signInOpen: false,
+          });
+        }
+        if (provider !== "xaman") void forgetXaman();
+      },
+      signOut: () => {
+        set({
+          wallet: null,
+          trust: [],
+          holdings: {},
+          orders: [],
+          fills: [],
+          deposits: [],
+          linked: null,
+          paidFees: [],
+          signInOpen: false,
+          depositOpen: false,
+        });
+        void forgetXaman();
+      },
+      deposit: (amount) => {
+        const { wallet, deposits } = get();
+        if (!wallet || !(amount > 0)) return;
+        set({
+          wallet: { ...wallet, xrp: wallet.xrp + amount },
+          deposits: [{ id: uid(), amount, ts: Date.now(), label: "Deposit" }, ...deposits],
+          depositOpen: false,
+        });
+      },
+      toggleWatch: (symbol) => {
+        const s = symbol.toUpperCase();
+        const watch = get().watch;
+        set({ watch: watch.includes(s) ? watch.filter((x) => x !== s) : [...watch, s] });
+      },
+      toggleFollow: (handle) => {
+        const h = handle.toLowerCase();
+        const follows = get().follows;
+        set({ follows: follows.includes(h) ? follows.filter((x) => x !== h) : [...follows, h] });
+      },
+      toggleLike: (id) => {
+        const likes = get().likes;
+        set({ likes: likes.includes(id) ? likes.filter((x) => x !== id) : [...likes, id] });
+      },
+      toggleBlur: () => set({ blur: !get().blur }),
+      setLaunchWatch: (on) => set({ launchWatch: on }),
+      addReply: (postId, text) => {
+        const clean = text.trim();
+        if (!clean || !get().wallet) return;
+        set({ replies: [{ id: uid(), postId, text: clean.slice(0, 280), ts: Date.now() }, ...get().replies] });
+      },
+      place: (input) => {
+        const cur = get();
+        if (!cur.wallet) return { ok: false, error: "Sign in to get a wallet." };
+        if (!(input.spend > 0) || !Number.isFinite(input.spend)) return { ok: false, error: "Enter an amount." };
+        if (input.mode === "limit" && !(input.limitXrp > 0)) return { ok: false, error: "Enter a limit price." };
+
+        let wallet = { ...cur.wallet };
+        let holdings = { ...cur.holdings };
+        let trust = [...cur.trust];
+        let orders = [...cur.orders];
+        const fills = [...cur.fills];
+
+        const takeFee = () => {
+          if (wallet.xrp < FEE) return false;
+          wallet = { ...wallet, xrp: wallet.xrp - FEE };
+          return true;
+        };
+
+        const snapshot = (): Persisted => ({
+          wallet,
+          trust,
+          holdings,
+          orders,
+          fills,
+          watch: cur.watch,
+          follows: cur.follows,
+          likes: cur.likes,
+          replies: cur.replies,
+          blur: cur.blur,
+          launchWatch: cur.launchWatch,
+          deposits: cur.deposits,
+          linked: cur.linked,
+          paidFees: cur.paidFees,
+        });
+
+        const expectedFee = feeDueNow(input);
+        if (Math.abs((input.deskFee ?? 0) - expectedFee) > 5e-7) {
+          return { ok: false, error: "Desk fee does not match 0.18%, capped at 4 XRP. Buys under 5 XRP are free." };
+        }
+        const feeHash = input.feeHash?.toUpperCase();
+        if (expectedFee > 0) {
+          if (!feeHash) return { ok: false, error: "Pay the desk fee in Joey or Xaman before this trade." };
+          if (cur.paidFees.includes(feeHash)) return { ok: false, error: "That desk fee was already used." };
+        }
+        const paidFees = feeHash && expectedFee > 0 ? [...cur.paidFees, feeHash].slice(-40) : cur.paidFees;
+
+        if (input.side === "buy") {
+          const cross = input.mode === "market" || input.limitXrp >= input.marketPrice - 1e-12;
+          const px = input.execPrice;
+          const tokens = input.spend / px;
+          const needLine = !trust.includes(input.symbol);
+          const reserveNeed = needLine ? LINE : 0;
+          if (wallet.xrp < input.spend + FEE + reserveNeed + expectedFee) {
+            if (needLine && wallet.xrp < LINE + FEE) {
+              return { ok: false, error: "Not enough XRP for the 0.2 XRP token approval." };
+            }
+            return { ok: false, error: "Not enough paper XRP for this order and the desk fee." };
+          }
+          if (!takeFee()) return { ok: false, error: "Not enough XRP to pay the network fee." };
+          wallet = { ...wallet, xrp: wallet.xrp - input.spend };
+
+          if (!cross) {
+            orders = [
+              {
+                id: uid(),
+                symbol: input.symbol,
+                side: "buy",
+                tokenAmount: input.spend / input.limitXrp,
+                escrowXrp: input.spend,
+                limitXrp: input.limitXrp,
+                ts: Date.now(),
+              },
+              ...orders,
+            ];
+            set({ wallet, orders });
+            return { ok: true };
+          }
+
+          const lined = ensureLine(snapshot(), input.symbol);
+          if (!lined.ok) {
+            wallet = { ...wallet, xrp: wallet.xrp + input.spend + FEE };
+            return lined;
+          }
+          wallet = lined.next.wallet!;
+          trust = lined.next.trust;
+          if (expectedFee > 0) wallet = { ...wallet, xrp: wallet.xrp - expectedFee };
+          holdings = addHolding(holdings, input.symbol, tokens, input.spend);
+          const fill: Fill = {
+            id: uid(),
+            symbol: input.symbol,
+            side: "buy",
+            tokenAmount: tokens,
+            xrpAmount: input.spend,
+            priceXrp: px,
+            mode: input.mode,
+            ts: Date.now(),
+          };
+          fills.unshift(fill);
+          set({ wallet, trust, holdings, fills, paidFees });
+          pushTape({
+            id: fill.id,
+            symbol: fill.symbol,
+            side: "buy",
+            xrp: fill.xrpAmount,
+            tokenAmt: fill.tokenAmount,
+            ts: fill.ts,
+            who: wallet.address,
+          });
+          return { ok: true, fill };
+        }
+
+        const held = holdings[input.symbol]?.amount ?? 0;
+        if (input.spend > held + 1e-9) {
+          return { ok: false, error: "Nothing to sell beyond what's free in this wallet." };
+        }
+        const cross = input.mode === "market" || input.limitXrp <= input.marketPrice + 1e-12;
+        const px = input.execPrice;
+        const recvPreview = input.spend * px;
+        if (cross && wallet.xrp + recvPreview < FEE + expectedFee) {
+          return { ok: false, error: "Not enough paper XRP to cover the desk fee." };
+        }
+        if (!takeFee()) return { ok: false, error: "Not enough XRP to pay the network fee." };
+        const prev = holdings[input.symbol] ?? { amount: 0, costXrp: 0 };
+        const costOut = prev.amount > 0 ? (prev.costXrp * input.spend) / prev.amount : 0;
+        holdings = {
+          ...holdings,
+          [input.symbol]: { amount: prev.amount - input.spend, costXrp: Math.max(0, prev.costXrp - costOut) },
+        };
+
+        if (!cross) {
+          orders = [
+            {
+              id: uid(),
+              symbol: input.symbol,
+              side: "sell",
+              tokenAmount: input.spend,
+              escrowXrp: 0,
+              limitXrp: input.limitXrp,
+              ts: Date.now(),
+            },
+            ...orders,
+          ];
+          set({ wallet, holdings, orders });
+          return { ok: true };
+        }
+
+        const recv = input.spend * px;
+        wallet = { ...wallet, xrp: wallet.xrp + recv - expectedFee };
+        let next: Persisted = { ...snapshot(), wallet, holdings, paidFees };
+        next = maybeDropLine(next, input.symbol);
+        const fill: Fill = {
+          id: uid(),
+          symbol: input.symbol,
+          side: "sell",
+          tokenAmount: input.spend,
+          xrpAmount: recv,
+          priceXrp: px,
+          mode: input.mode,
+          ts: Date.now(),
+        };
+        next.fills = [fill, ...next.fills];
+        set({ wallet: next.wallet, trust: next.trust, holdings: next.holdings, fills: next.fills, paidFees: next.paidFees });
+        pushTape({
+          id: fill.id,
+          symbol: fill.symbol,
+          side: "sell",
+          xrp: fill.xrpAmount,
+          tokenAmt: fill.tokenAmount,
+          ts: fill.ts,
+          who: wallet.address,
+        });
+        return { ok: true, fill };
+      },
+      cancel: (id) => {
+        const cur = get();
+        const order = cur.orders.find((o) => o.id === id);
+        if (!order || !cur.wallet) return;
+        let wallet = { ...cur.wallet };
+        let holdings = { ...cur.holdings };
+        if (order.side === "buy") {
+          wallet = { ...wallet, xrp: wallet.xrp + order.escrowXrp };
+        } else {
+          holdings = addHolding(holdings, order.symbol, order.tokenAmount, 0);
+        }
+        let next: Persisted = {
+          ...cur,
+          wallet,
+          holdings,
+          orders: cur.orders.filter((o) => o.id !== id),
+        };
+        next = maybeDropLine(next, order.symbol);
+        set({ wallet: next.wallet, holdings: next.holdings, orders: next.orders, trust: next.trust });
+      },
+      settle: (id, feeHash) => {
+        const cur = get();
+        const order = cur.orders.find((o) => o.id === id && o.awaitingFee);
+        if (!order || !cur.wallet) return { ok: false, error: "Nothing to settle." };
+        const hash = feeHash.toUpperCase();
+        if (cur.paidFees.includes(hash)) return { ok: false, error: "That desk fee was already used." };
+        const fee = orderFeeXrp(order);
+        let wallet = { ...cur.wallet };
+        let holdings = { ...cur.holdings };
+        let trust = [...cur.trust];
+        if (order.side === "buy") {
+          if (wallet.xrp < fee) return { ok: false, error: "Not enough paper XRP for the desk fee." };
+          const draft: Persisted = { ...cur, wallet, holdings, trust };
+          const lined = ensureLine(draft, order.symbol);
+          if (!lined.ok) return lined;
+          wallet = { ...lined.next.wallet!, xrp: lined.next.wallet!.xrp - fee };
+          trust = lined.next.trust;
+          holdings = addHolding(holdings, order.symbol, order.tokenAmount, order.escrowXrp);
+        } else {
+          const recv = order.tokenAmount * order.limitXrp;
+          if (wallet.xrp + recv < fee) return { ok: false, error: "Not enough paper XRP for the desk fee." };
+          wallet = { ...wallet, xrp: wallet.xrp + recv - fee };
+        }
+        const fill: Fill = {
+          id: uid(),
+          symbol: order.symbol,
+          side: order.side,
+          tokenAmount: order.tokenAmount,
+          xrpAmount: order.side === "buy" ? order.escrowXrp : order.tokenAmount * order.limitXrp,
+          priceXrp: order.limitXrp,
+          mode: "limit",
+          ts: Date.now(),
+        };
+        let next: Persisted = {
+          ...cur,
+          wallet,
+          trust,
+          holdings,
+          orders: cur.orders.filter((o) => o.id !== id),
+          fills: [fill, ...cur.fills],
+          paidFees: [...cur.paidFees, hash].slice(-40),
+        };
+        next = maybeDropLine(next, order.symbol);
+        set({
+          wallet: next.wallet,
+          trust: next.trust,
+          holdings: next.holdings,
+          orders: next.orders,
+          fills: next.fills,
+          paidFees: next.paidFees,
+        });
+        pushTape({
+          id: fill.id,
+          symbol: fill.symbol,
+          side: fill.side,
+          xrp: fill.xrpAmount,
+          tokenAmt: fill.tokenAmount,
+          ts: fill.ts,
+          who: wallet.address,
+        });
+        return { ok: true, fill };
+      },
+      match: (prices) => {
+        const cur = get();
+        if (!cur.wallet || cur.orders.length === 0) return [];
+        const due: { symbol: string; side: "buy" | "sell"; feeXrp: number }[] = [];
+        let changed = false;
+        const orders = cur.orders.map((order) => {
+          if (order.awaitingFee) return order;
+          const mkt = prices[order.symbol];
+          if (mkt == null) return order;
+          const hit = order.side === "buy" ? mkt <= order.limitXrp : mkt >= order.limitXrp;
+          if (!hit) return order;
+          changed = true;
+          due.push({ symbol: order.symbol, side: order.side, feeXrp: orderFeeXrp(order) });
+          return { ...order, awaitingFee: true };
+        });
+        if (changed) set({ orders });
+        return due;
+      },
+    }),
+    {
+      name: "azure-desk",
+      skipHydration: true,
+      onRehydrateStorage: () => () => {
+        const cur = useDesk.getState();
+        const linked = cur.linked
+          ? { provider: cur.linked.provider, address: cur.linked.address, appId: cur.linked.appId, topic: cur.linked.topic }
+          : null;
+        const mapSym = (s: string) => (s === "AZURE" ? "BLUE" : s);
+        const needs =
+          Boolean(cur.holdings.AZURE) ||
+          cur.trust.includes("AZURE") ||
+          cur.watch.includes("AZURE") ||
+          cur.orders.some((o) => o.symbol === "AZURE") ||
+          cur.fills.some((f) => f.symbol === "AZURE");
+        if (!needs) {
+          useDesk.setState({ linked });
+          return;
+        }
+        const holdings = { ...cur.holdings };
+        if (holdings.AZURE) {
+          const next = holdings.BLUE;
+          holdings.BLUE = next
+            ? { amount: next.amount + holdings.AZURE.amount, costXrp: next.costXrp + holdings.AZURE.costXrp }
+            : holdings.AZURE;
+          delete holdings.AZURE;
+        }
+        useDesk.setState({
+          holdings,
+          trust: cur.trust.map(mapSym),
+          watch: [...new Set(cur.watch.map(mapSym))],
+          orders: cur.orders.map((o) => (o.symbol === "AZURE" ? { ...o, symbol: "BLUE" } : o)),
+          fills: cur.fills.map((f) => (f.symbol === "AZURE" ? { ...f, symbol: "BLUE" } : f)),
+          linked,
+        });
+      },
+      partialize: (s) => ({
+        wallet: s.wallet,
+        trust: s.trust,
+        holdings: s.holdings,
+        orders: s.orders,
+        fills: s.fills,
+        watch: s.watch,
+        follows: s.follows,
+        likes: s.likes,
+        replies: s.replies,
+        blur: s.blur,
+        launchWatch: s.launchWatch,
+        deposits: s.deposits,
+        linked: s.linked
+          ? { provider: s.linked.provider, address: s.linked.address, appId: s.linked.appId, topic: s.linked.topic }
+          : null,
+        paidFees: s.paidFees,
+      }),
+    },
+  ),
+);
+</code></pre>
+</section>
+<section data-file="src/lib/discover.ts">
+<h2>src/lib/discover.ts</h2>
+<pre><code>import { useSyncExternalStore } from "react";
+import { toast } from "sonner";
+import { addLaunch, restoreLaunchFeed } from "@/lib/launch-feed";
+import { currencyLabel, launchPairs, recentPoolCreates, tradableTokens } from "@/lib/ledger";
+import { allTokens, registerLiveToken } from "@/lib/market";
+
+type Snap = { hidden: number; launches: number };
+
+const RIPPLE_EPOCH = 946684800;
+const DAY = 24 * 60 * 60 * 1000;
+const ADDR = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+const FRESH_KEY = "jungle-fresh-accounts";
+let snap: Snap = { hidden: 0, launches: 0 };
+const listeners = new Set<() => void>();
+let started = false;
+const seen = new Set<string>();
+const freshAccounts = new Map<string, number>();
+let freshLoaded = false;
+
+function publish(next: Snap) {
+  snap = next;
+  for (const listener of listeners) listener();
+}
+
+export function useDiscover() {
+  return useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => snap,
+    () => snap,
+  );
+}
+
+export function bootDiscover() {
+  if (started || typeof window === "undefined") return;
+  started = true;
+  restoreLaunchFeed();
+  loadFresh();
+  void loadBook();
+  void backfillPools();
+  connect();
+}
+
+function connect() {
+  let socket: WebSocket;
+  try {
+    socket = new WebSocket("wss://xrplcluster.com");
+  } catch {
+    window.setTimeout(connect, 4000);
+    return;
+  }
+  socket.onopen = () => {
+    socket.send(JSON.stringify({ id: 1, command: "subscribe", streams: ["transactions"] }));
+  };
+  socket.onmessage = (event) => {
+    let message: { type?: string; validated?: boolean; engine_result?: string; transaction?: unknown; tx_json?: unknown; meta?: unknown };
+    try {
+      message = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+    if (message.type !== "transaction" || message.validated !== true) return;
+    const meta = message.meta as { TransactionResult?: string } | undefined;
+    const result = meta?.TransactionResult || message.engine_result;
+    if (result && result !== "tesSUCCESS") return;
+    const body = message as { meta?: unknown; metaData?: unknown };
+    noteLedger(message.transaction ?? message.tx_json, body.meta ?? body.metaData);
+  };
+  socket.onclose = () => window.setTimeout(connect, 3000);
+  socket.onerror = () => socket.close();
+}
+
+function noteLedger(tx: unknown, meta: unknown) {
+  const born = Date.now();
+  const created = createdAccounts(meta);
+  if (created.length) {
+    for (const address of created) freshAccounts.set(address, born);
+    pruneFresh(born);
+    saveFresh();
+  } else {
+    pruneFresh(born);
+  }
+  for (const pair of launchPairs(tx)) {
+    record(pair.currency, pair.issuer, pair.code, "lp", born);
+  }
+  const row = tx && typeof tx === "object" ? (tx as Record<string, unknown>) : null;
+  if (row?.TransactionType === "AccountSet" && Number(row.SetFlag) === 8 && typeof row.Account === "string") {
+    const created = freshAccounts.get(row.Account);
+    if (created && born - created < DAY) record("", row.Account, "NEW", "issuer", created);
+  }
+  for (const pair of iouIssuers(tx)) {
+    const created = freshAccounts.get(pair.issuer);
+    if (!created || born - created >= DAY) continue;
+    record(pair.currency, pair.issuer, pair.code, "issuer", created);
+  }
+}
+
+function record(currency: string, issuer: string, code: string, kind: "lp" | "issuer", born: number) {
+  if (!ADDR.test(issuer)) return;
+  const now = Date.now();
+  if (now - born >= DAY || born > now + 60_000) return;
+  const symbol = code || (currency ? currencyLabel(currency) : "NEW");
+  const fresh = addLaunch({ kind, currency, issuer, symbol, born });
+  const recent = fresh && now - born < 2 * 60 * 1000;
+  if (!currency) {
+    if (recent) toast(`New issuer: ${issuer.slice(0, 6)}`);
+    return;
+  }
+  const key = `${currency}:${issuer}`;
+  if (!seen.has(key)) {
+    seen.add(key);
+    if (!allTokens().some((token) => token.currency === currency && token.issuer === issuer)) {
+      registerLiveToken({ code: symbol, currency, issuer, launch: true });
+      publish({ hidden: snap.hidden, launches: snap.launches + 1 });
+    }
+  }
+  if (recent) toast(kind === "lp" ? `New LP: ${symbol}` : `New issuer: ${symbol}`);
+}
+
+function pruneFresh(now: number) {
+  let dropped = false;
+  for (const [address, born] of freshAccounts) {
+    if (now - born >= DAY || born > now + 60_000) {
+      freshAccounts.delete(address);
+      dropped = true;
+    }
+  }
+  if (dropped) saveFresh();
+}
+
+function loadFresh() {
+  if (freshLoaded || typeof localStorage === "undefined") return;
+  freshLoaded = true;
+  try {
+    const raw = JSON.parse(localStorage.getItem(FRESH_KEY) || "[]") as unknown;
+    if (!Array.isArray(raw)) return;
+    const now = Date.now();
+    for (const pair of raw) {
+      if (!Array.isArray(pair) || typeof pair[0] !== "string" || typeof pair[1] !== "number") continue;
+      if (!ADDR.test(pair[0]) || now - pair[1] >= DAY || pair[1] > now + 60_000) continue;
+      freshAccounts.set(pair[0], pair[1]);
+    }
+  } catch {
+    /* ignore a bad cache */
+  }
+}
+
+function saveFresh() {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(FRESH_KEY, JSON.stringify([...freshAccounts]));
+  } catch {
+    /* the live set still works for this tab */
+  }
+}
+
+function createdAccounts(meta: unknown) {
+  const nodes = meta && typeof meta === "object" ? (meta as { AffectedNodes?: unknown }).AffectedNodes : undefined;
+  if (!Array.isArray(nodes)) return [];
+  const out: string[] = [];
+  for (const node of nodes) {
+    if (!node || typeof node !== "object") continue;
+    const created = (node as { CreatedNode?: { LedgerEntryType?: string; NewFields?: { Account?: string } } }).CreatedNode;
+    if (created?.LedgerEntryType !== "AccountRoot") continue;
+    const account = created.NewFields?.Account;
+    if (typeof account === "string" && ADDR.test(account)) out.push(account);
+  }
+  return out;
+}
+
+function iouIssuers(tx: unknown) {
+  if (!tx || typeof tx !== "object") return [];
+  const row = tx as Record<string, unknown>;
+  const out: { currency: string; issuer: string; code: string }[] = [];
+  for (const field of [row.Amount, row.Amount2, row.LimitAmount, row.TakerGets, row.TakerPays]) {
+    if (!field || typeof field !== "object") continue;
+    const iou = field as { currency?: unknown; issuer?: unknown };
+    if (typeof iou.currency !== "string" || typeof iou.issuer !== "string" || iou.currency === "XRP") continue;
+    if (!ADDR.test(iou.issuer)) continue;
+    const currency = iou.currency.toUpperCase();
+    out.push({ currency, issuer: iou.issuer, code: currencyLabel(currency) });
+  }
+  return out;
+}
+
+async function backfillPools() {
+  try {
+    const page = await recentPoolCreates();
+    const closeMs = page.close > 0 ? (page.close + RIPPLE_EPOCH) * 1000 : Date.now();
+    for (const row of page.found) {
+      const lag = page.index > row.ledger ? (page.index - row.ledger) * 4000 : 0;
+      const born = closeMs - lag;
+      if (Date.now() - born >= DAY) continue;
+      record(row.currency, row.issuer, row.code, "lp", born);
+    }
+  } catch {
+    /* the live stream still catches the next pool */
+  }
+}
+
+async function loadBook() {
+  try {
+    const book = await tradableTokens();
+    for (let i = 0; i < book.tokens.length; i++) {
+      const token = book.tokens[i];
+      if (!token) continue;
+      seen.add(`${token.currency}:${token.issuer}`);
+      registerLiveToken({ ...token, quiet: i < book.tokens.length - 1 });
+    }
+  } catch {
+    /* BCHAMP stays tradable if the directory is down */
+  }
+}
+</code></pre>
+</section>
+<section data-file="src/lib/env.server.ts">
+<h2>src/lib/env.server.ts</h2>
+<pre><code>export function env(key: string): string | undefined {
+  const v = process.env[key]?.trim();
+  return v || undefined;
+}
+
+/**
+ * Workspace preview vs deployed app. The deployer writes GROK_PROJECT_ID on
+ * every publish; the sandbox preview never has it. Single source of truth for
+ * the split — gate audience, gate endpoints and connector-token semantics all
+ * key off this predicate.
+ */
+export function isWorkspacePreview(): boolean {
+  return !env("GROK_PROJECT_ID");
+}
+</code></pre>
+</section>
+<section data-file="src/lib/error-component.tsx">
+<h2>src/lib/error-component.tsx</h2>
+<pre><code>import type { ErrorComponentProps } from "@tanstack/react-router";
+import { TriangleAlert } from "lucide-react";
+
+const FALLBACK_MESSAGE = "An unexpected error occurred. Try reloading the page.";
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === "string" && error) return error;
+  return FALLBACK_MESSAGE;
+}
+
+export function AppErrorComponent({ error }: ErrorComponentProps) {
+  return (
+    <main
+      className={
+        "flex min-h-screen flex-col items-center justify-center gap-3 px-6 text-center " +
+        "bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-50"
+      }
+    >
+      <span className="text-red-500" aria-hidden="true">
+        <TriangleAlert className="size-10" strokeWidth={2} />
+      </span>
+      <h1 className="text-lg font-semibold">Something went wrong</h1>
+      <p className="max-w-md text-sm break-words text-zinc-500 dark:text-zinc-400">
+        {errorMessage(error)}
+      </p>
+    </main>
+  );
+}
+</code></pre>
+</section>
+<section data-file="src/lib/fees.ts">
+<h2>src/lib/fees.ts</h2>
+<pre><code>export const DESK_FEE_RATE = 0.0018;
+export const DESK_FEE_CAP_XRP = 4;
+export const DESK_FEE_FREE_BUY_XRP = 5;
+export const FEE_DEST = "rsrrvV8LPFsXdiJeMVK1Vbg9rTP6jjZgpB";
+export const DEFAULT_SLIP_PCT = 2;
+
+/** 0.1% to 50%, one decimal. Bad input falls back to 2%. */
+export function clampSlipPct(value: number) {
+  if (!Number.isFinite(value) || !(value > 0)) return DEFAULT_SLIP_PCT;
+  const clamped = Math.min(50, Math.max(0.1, value));
+  return Math.round(clamped * 10) / 10;
+}
+
+/** Share of the quoted amount a market order will still accept. 2% → 0.98. */
+export function slipKeep(pct: number) {
+  return 1 - clampSlipPct(pct) / 100;
+}
+
+/** How far a path quote may sit past the amount you typed. 2% → 1.02. */
+export function slipCap(pct: number) {
+  return 1 + clampSlipPct(pct) / 100;
+}
+
+export function deskFeeXrp(notionalXrp: number, side?: "buy" | "sell") {
+  if (!(notionalXrp > 0) || !Number.isFinite(notionalXrp)) return 0;
+  if (side === "buy" && notionalXrp < DESK_FEE_FREE_BUY_XRP) return 0;
+  const capped = Math.min(DESK_FEE_CAP_XRP, notionalXrp * DESK_FEE_RATE);
+  const drops = Math.round(capped * 1_000_000);
+  if (drops <= 0) return 0;
+  return Math.min(DESK_FEE_CAP_XRP, drops / 1_000_000);
+}
+
+export function xrpToDrops(xrp: number) {
+  return String(Math.round(xrp * 1_000_000));
+}
+
+export function crosses(input: {
+  mode: "market" | "limit";
+  side: "buy" | "sell";
+  limitXrp: number;
+  marketPrice: number;
+}) {
+  return (
+    input.mode === "market" ||
+    (input.side === "buy" ? input.limitXrp >= input.marketPrice - 1e-12 : input.limitXrp <= input.marketPrice + 1e-12)
+  );
+}
+
+export function feeDueNow(input: {
+  mode: "market" | "limit";
+  side: "buy" | "sell";
+  spend: number;
+  execPrice: number;
+  limitXrp: number;
+  marketPrice: number;
+}) {
+  if (!crosses(input)) return 0;
+  const notional = input.side === "buy" ? input.spend : input.spend * input.execPrice;
+  return deskFeeXrp(notional, input.side);
+}
+
+export function orderFeeXrp(order: { side: "buy" | "sell"; escrowXrp: number; tokenAmount: number; limitXrp: number }) {
+  const notional = order.side === "buy" ? order.escrowXrp : order.tokenAmount * order.limitXrp;
+  return deskFeeXrp(notional, order.side);

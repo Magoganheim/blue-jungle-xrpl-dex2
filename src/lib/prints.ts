@@ -16,10 +16,10 @@ export type LivePrint = {
 };
 
 export type ChartRange = "1D" | "7D" | "1M" | "3M";
-export type ChartInterval = "15m" | "1h" | "4h" | "1d";
+export type ChartInterval = "1m" | "15m" | "1h" | "4h" | "1d";
 
 const RANGES = new Set<ChartRange>(["1D", "7D", "1M", "3M"]);
-const INTERVALS = new Set<ChartInterval>(["15m", "1h", "4h", "1d"]);
+const INTERVALS = new Set<ChartInterval>(["1m", "15m", "1h", "4h", "1d"]);
 const CHART_MS = 45_000;
 const PRINT_MS = 20_000;
 const SPARK_MS = 3 * 60_000;
@@ -145,7 +145,7 @@ export const tokenChart = createServerFn({ method: "POST" })
     if (hit && Date.now() - hit.at < hit.ttl) return { candles: hit.value, ok: true as const };
     try {
       const candles = await pullChart(data.id, data.range, data.interval);
-      chartCache.set(key, { at: Date.now(), ttl: CHART_MS, value: candles });
+      chartCache.set(key, { at: Date.now(), ttl: data.interval === "1m" ? 20_000 : CHART_MS, value: candles });
       return { candles, ok: true as const };
     } catch {
       if (hit) return { candles: hit.value, ok: true as const };
@@ -207,7 +207,8 @@ export const tokenSparks = createServerFn({ method: "POST" })
   });
 
 async function pullChart(id: string, range: ChartRange, interval: ChartInterval) {
-  const url = `https://api.xrpl.to/v1/ohlc/${encodeURIComponent(id)}?range=${range}&interval=${interval}&vs_currency=USD&cb=240`;
+  const cb = interval === "1m" ? 90 : 240;
+  const url = `https://api.xrpl.to/v1/ohlc/${encodeURIComponent(id)}?range=${range}&interval=${interval}&vs_currency=USD&cb=${cb}`;
   return parseOhlc(await getJson(url));
 }
 
@@ -358,7 +359,8 @@ export function useLiveChart(id: string, range: ChartRange, interval: ChartInter
     let dead = false;
     const load = () => {
       const hit = state.charts[key];
-      if (hit && !hit.error && Date.now() - hit.at < 35_000) return;
+      const stale = interval === "1m" ? 18_000 : 35_000;
+      if (hit && !hit.error && Date.now() - hit.at < stale) return;
       void tokenChart({ data: { id, range, interval } })
         .then((res) => {
           if (dead) return;
@@ -378,7 +380,7 @@ export function useLiveChart(id: string, range: ChartRange, interval: ChartInter
         });
     };
     load();
-    const timer = window.setInterval(load, 40_000);
+    const timer = window.setInterval(load, interval === "1m" ? 20_000 : 40_000);
     return () => {
       dead = true;
       window.clearInterval(timer);

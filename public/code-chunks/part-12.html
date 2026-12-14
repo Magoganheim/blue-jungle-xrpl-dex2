@@ -1,0 +1,1000 @@
+}
+
+const TF_ALL_OR_NOTHING = 0x00010000;
+const TF_INNER_BATCH = 0x40000000;
+
+type TxJson = { TransactionType: string } & Record<string, unknown>;
+
+/** One outer Batch: the trade (and a trust line, if needed) plus a separate fee payment. All apply, or none do. */
+export function batchTrade(input: {
+  account: string;
+  sequence: number;
+  trades: TxJson[];
+  feeDrops: string;
+}): TxJson {
+  if (!Number.isInteger(input.sequence) || input.sequence <= 0) throw new Error("Could not read the wallet sequence.");
+  if (!/^\d+$/.test(input.feeDrops) || input.feeDrops === "0") throw new Error("Desk fee is too small to batch.");
+  const inners: TxJson[] = [
+    ...input.trades,
+    {
+      TransactionType: "Payment",
+      Destination: FEE_DEST,
+      Amount: input.feeDrops,
+    },
+  ];
+  if (inners.length < 2 || inners.length > 8) throw new Error("Could not build the trade batch.");
+  return {
+    TransactionType: "Batch",
+    Account: input.account,
+    Flags: TF_ALL_OR_NOTHING,
+    Sequence: input.sequence,
+    RawTransactions: inners.map((tx, index) => {
+      const flags = (typeof tx.Flags === "number" ? tx.Flags : 0) | TF_INNER_BATCH;
+      return {
+        RawTransaction: {
+          ...tx,
+          Account: input.account,
+          Flags: flags,
+          Sequence: input.sequence + 1 + index,
+          Fee: "0",
+          SigningPubKey: "",
+        },
+      };
+    }),
+  };
+}
+
+/** Batch Joey can number itself. Sequence is left out so the wallet fills it and still opens the approval. */
+export function walletBatch(account: string, trades: TxJson[]): TxJson {
+  if (trades.length < 2 || trades.length > 8) throw new Error("Could not build the trade batch.");
+  return {
+    TransactionType: "Batch",
+    Account: account,
+    Flags: TF_ALL_OR_NOTHING,
+    RawTransactions: trades.map((tx) => ({
+      RawTransaction: {
+        ...tx,
+        Account: account,
+        Flags: (typeof tx.Flags === "number" ? tx.Flags : 0) | TF_INNER_BATCH,
+        Fee: "0",
+        SigningPubKey: "",
+      },
+    })),
+  };
+}
+</code></pre>
+</section>
+<section data-file="src/lib/format.ts">
+<h2>src/lib/format.ts</h2>
+<pre><code>const SUB = "₀₁₂₃₄₅₆₇₈₉";
+
+function sub(n: number) {
+  return String(n)
+    .split("")
+    .map((d) => SUB[Number(d)] ?? d)
+    .join("");
+}
+
+export function formatUsd(n: number) {
+  if (!Number.isFinite(n)) return "—";
+  const sign = n < 0 ? "−" : "";
+  const v = Math.abs(n);
+  if (v >= 1_000_000_000) return `${sign}$${(v / 1_000_000_000).toFixed(2)}B`;
+  if (v >= 1_000_000) return `${sign}$${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 10_000) return `${sign}$${(v / 1_000).toFixed(1)}K`;
+  if (v >= 1_000) return `${sign}$${v.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
+  if (v >= 1) return `${sign}$${v.toFixed(2)}`;
+  if (v >= 0.01) return `${sign}$${v.toFixed(4)}`;
+  return sign + tinyUsd(v);
+}
+
+export function formatCompactUsd(n: number) {
+  if (!Number.isFinite(n)) return "—";
+  const sign = n < 0 ? "−" : "";
+  const v = Math.abs(n);
+  if (v >= 1_000_000_000) return `${sign}$${(v / 1_000_000_000).toFixed(2)}B`;
+  if (v >= 1_000_000) return `${sign}$${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1_000) return `${sign}$${(v / 1_000).toFixed(v >= 10_000 ? 1 : 2)}K`;
+  if (v >= 1) return `${sign}$${v.toFixed(0)}`;
+  return formatUsd(n);
+}
+
+function tinyUsd(v: number) {
+  const s = v.toFixed(12);
+  const m = /^0\.(0+)(\d+)/.exec(s);
+  if (!m) return `$${v.toPrecision(2)}`;
+  const zeros = m[1].length;
+  const digits = m[2].slice(0, 4).replace(/0+$/, "") || "0";
+  if (zeros < 2) return `$${v.toFixed(zeros + 4)}`;
+  return `$0.0${sub(zeros)}${digits}`;
+}
+
+export function formatPx(n: number) {
+  if (!Number.isFinite(n)) return "—";
+  const v = Math.abs(n);
+  if (v >= 100) return v.toFixed(2);
+  if (v >= 1) return v.toFixed(4);
+  if (v >= 0.01) return v.toFixed(5);
+  const s = v.toFixed(12);
+  const m = /^0\.(0+)(\d+)/.exec(s);
+  if (!m) return v.toPrecision(3);
+  const zeros = m[1].length;
+  const digits = m[2].slice(0, 4).replace(/0+$/, "") || "0";
+  if (zeros < 2) return v.toFixed(zeros + 4);
+  return `0.0${sub(zeros)}${digits}`;
+}
+
+export function formatXrp(n: number, digits = 2) {
+  if (!Number.isFinite(n)) return "—";
+  const sign = n < 0 ? "−" : "";
+  const v = Math.abs(n);
+  if (v >= 1000) return sign + v.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  if (v >= 1) return sign + v.toFixed(digits);
+  const cut = v.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  return sign + cut;
+}
+
+export function formatAmt(n: number) {
+  if (!Number.isFinite(n)) return "—";
+  const v = Math.abs(n);
+  const sign = n < 0 ? "−" : "";
+  if (v >= 1_000_000_000) return `${sign}${(v / 1_000_000_000).toFixed(2)}B`;
+  if (v >= 1_000_000) return `${sign}${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 10_000) return `${sign}${(v / 1_000).toFixed(2)}K`;
+  if (v >= 1) return sign + v.toLocaleString("en-US", { maximumFractionDigits: v >= 100 ? 2 : 4 });
+  return sign + v.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+export function formatPct(n: number) {
+  if (!Number.isFinite(n)) return "—";
+  const sign = n > 0 ? "+" : n < 0 ? "−" : "";
+  return `${sign}${Math.abs(n).toFixed(2)}%`;
+}
+
+export function pctClass(n: number) {
+  if (n > 0.004) return "text-up";
+  if (n < -0.004) return "text-down";
+  return "text-mist";
+}
+
+export function shortAddr(a: string) {
+  if (a.length < 10) return a;
+  return `${a.slice(0, 4)}…${a.slice(-4)}`;
+}
+
+export function ageLabel(hours: number) {
+  if (!(hours >= 0)) return "—";
+  if (hours < 1) return `${Math.max(1, Math.round(hours * 60))}m`;
+  if (hours < 48) return `${Math.max(1, Math.round(hours))}h`;
+  const days = hours / 24;
+  if (days < 60) return `${Math.max(1, Math.round(days))}d`;
+  if (days < 365) return `${Math.max(1, Math.round(days / 30))}mo`;
+  const years = days / 365;
+  return years < 10 ? `${years.toFixed(1)}y` : `${Math.round(years)}y`;
+}
+
+export function tokenAge(token: { born?: number; ageHours: number }) {
+  if (token.born && Date.now() - token.born < 60_000) return "now";
+  const hours = token.born ? Math.max(0, (Date.now() - token.born) / 3_600_000) : token.ageHours;
+  if (!(hours >= 0) || hours >= 24 * 390) return "";
+  return ageLabel(hours);
+}
+
+export function agoLabel(ts: number, now: number) {
+  const s = Math.max(0, Math.round((now - ts) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h}h`;
+  return `${Math.round(h / 24)}d`;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/joey-wc.ts">
+<h2>src/lib/joey-wc.ts</h2>
+<pre><code>import type UniversalProvider from "@walletconnect/universal-provider";
+
+/** Same XRPL namespace XMagnetic requests. One method, mainnet only. No submit or autofill flags. */
+const METHODS = ["xrpl_signTransaction"];
+const EVENTS = ["accountsChanged", "chainChanged"];
+
+/** Public project id shipped in Joey's own WalletConnect toolkit. Override with VITE_REOWN_PROJECT_ID. */
+const JOEY_TOOLKIT_PROJECT = "6fbf60cab61d67077e152c05fea4e4b0";
+
+export type WcKind = "joey" | "katz" | "wc";
+
+type Session = { topic: string; namespaces?: { xrpl?: { accounts?: string[]; methods?: string[] } } };
+
+export type WcQr = {
+  uri: string;
+  deeplink: string;
+  done: Promise<{ address: string; topic: string }>;
+};
+
+const LABEL: Record<WcKind, string> = {
+  joey: "Joey",
+  katz: "Katz",
+  wc: "WalletConnect",
+};
+
+let providerPromise: Promise<UniversalProvider> | null = null;
+let pending: WcQr | null = null;
+let pendingAt = 0;
+let pairGen = 0;
+let activeKind: WcKind = "joey";
+
+function projectId() {
+  const env = import.meta.env as { VITE_REOWN_PROJECT_ID?: string; VITE_WALLETCONNECT_PROJECT_ID?: string };
+  return env.VITE_REOWN_PROJECT_ID?.trim() || env.VITE_WALLETCONNECT_PROJECT_ID?.trim() || JOEY_TOOLKIT_PROJECT;
+}
+
+function label(kind: WcKind = activeKind) {
+  return LABEL[kind];
+}
+
+function deeplinkFor(kind: WcKind, uri: string) {
+  const encoded = encodeURIComponent(uri);
+  if (kind === "joey") return `joey://settings/wc?uri=${encoded}`;
+  if (kind === "katz") return `https://katzwallet.com/wc?uri=${encoded}`;
+  return "";
+}
+
+function approvedAccount(session: Session, kind: WcKind) {
+  const name = label(kind);
+  const accounts = session.namespaces?.xrpl?.accounts ?? [];
+  const main = accounts.find((account) => account.startsWith("xrpl:0:"));
+  const picked = main ?? accounts.find((account) => /r[1-9A-HJ-NP-Za-km-z]{24,34}/.test(account));
+  const address = picked?.match(/r[1-9A-HJ-NP-Za-km-z]{24,34}/)?.[0] ?? "";
+  if (!address) {
+    if (accounts.some((account) => account.startsWith("xrpl:1:") || account.startsWith("xrpl:2:"))) {
+      throw new Error(`Switch ${name} to XRPL mainnet, then scan again.`);
+    }
+    throw new Error(`${name} did not share an account.`);
+  }
+  if (!main) throw new Error(`Switch ${name} to XRPL mainnet, then connect again.`);
+  return address;
+}
+
+function adopt(provider: UniversalProvider, topic?: string) {
+  const current = provider.session as Session | undefined;
+  if (current && (!topic || current.topic === topic)) return current;
+  const found = (provider.client.session.getAll() as Session[]).find((session) =>
+    topic ? session.topic === topic : Boolean(session.namespaces?.xrpl),
+  );
+  if (found) provider.session = found as UniversalProvider["session"];
+  return found;
+}
+
+function friendly(error: unknown, kind: WcKind = activeKind) {
+  const name = label(kind);
+  const message = error instanceof Error ? error.message : "";
+  if (/reject|declin|denied|cancel/i.test(message)) return new Error(`You declined the request in ${name}.`);
+  if (/expired/i.test(message)) return new Error(`That ${name} QR expired. Connect again.`);
+  return error instanceof Error ? error : new Error(`${name} could not complete that.`);
+}
+
+async function loadProvider() {
+  if (typeof window === "undefined") throw new Error("Connect the wallet in the browser.");
+  if (!providerPromise) {
+    providerPromise = (async () => {
+      const host = globalThis as { Buffer?: unknown };
+      if (!host.Buffer) {
+        const { Buffer } = await import("buffer");
+        host.Buffer = Buffer;
+      }
+      const mod = await import("@walletconnect/universal-provider");
+      return mod.default.init({
+        projectId: projectId(),
+        logger: "silent",
+        metadata: {
+          name: "XRPL Jungle Dex",
+          description: "Connecting does not let this site move funds. Every transaction still needs your approval.",
+          url: window.location.origin,
+          icons: [`${window.location.origin}/favicon.png`],
+          redirect: { universal: window.location.href, native: window.location.href },
+        },
+      });
+    })().catch((error: unknown) => {
+      providerPromise = null;
+      throw error;
+    });
+  }
+  return providerPromise;
+}
+
+function present(kind: WcKind, qr: WcQr): WcQr {
+  return { uri: qr.uri, deeplink: qr.uri ? deeplinkFor(kind, qr.uri) : "", done: qr.done };
+}
+
+/** Joey, Katz, and any other WalletConnect wallet share one pairing. The app that scans is the one that approves. */
+export async function openWcQr(kind: WcKind): Promise<WcQr> {
+  activeKind = kind;
+  if (pending && Date.now() - pendingAt < 180_000) return present(kind, pending);
+  pending = null;
+  const provider = await loadProvider();
+  const existing = adopt(provider);
+  if (existing) {
+    const { useDesk } = await import("@/lib/desk");
+    const linked = useDesk.getState().linked;
+    const linkedWc = linked?.provider === "joey" || linked?.provider === "katz" || linked?.provider === "wc";
+    const same = !linkedWc || linked?.provider === kind;
+    if (same) {
+      return { uri: "", deeplink: "", done: Promise.resolve({ address: approvedAccount(existing, kind), topic: existing.topic }) };
+    }
+    try {
+      await provider.disconnect();
+    } catch {
+      /* The previous session was already closed. */
+    }
+  }
+
+  const gen = ++pairGen;
+  let settled = false;
+  let resolveUri: (uri: string) => void = () => undefined;
+  let rejectUri: (error: Error) => void = () => undefined;
+  const uriPromise = new Promise<string>((resolve, reject) => {
+    resolveUri = (uri) => {
+      if (settled) return;
+      settled = true;
+      resolve(uri);
+    };
+    rejectUri = (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+  });
+  const onUri = (uri: string) => resolveUri(uri);
+  provider.on("display_uri", onUri);
+  const timer = window.setTimeout(() => rejectUri(new Error(`${label(kind)} QR did not start. Try again.`)), 12000);
+  const sessionPromise = provider
+    .connect({
+      namespaces: { xrpl: { chains: ["xrpl:0"], methods: METHODS, events: EVENTS } },
+    })
+    .finally(() => {
+      window.clearTimeout(timer);
+      provider.removeListener("display_uri", onUri);
+    });
+  void sessionPromise.catch((error: unknown) => rejectUri(error instanceof Error ? error : new Error(`${label(kind)} did not share an account.`)));
+
+  let uri = "";
+  try {
+    uri = await uriPromise;
+  } catch (error) {
+    if (gen === pairGen) {
+      pending = null;
+      providerPromise = null;
+    }
+    throw friendly(error, kind);
+  }
+
+  const done = sessionPromise
+    .then((session) => {
+      if (gen !== pairGen) throw new Error(`That ${label(kind)} QR expired. Connect again.`);
+      if (!session) throw new Error(`${label(kind)} did not share an account.`);
+      return { address: approvedAccount(session, kind), topic: session.topic };
+    })
+    .catch((error: unknown) => {
+      if (gen === pairGen) pending = null;
+      throw friendly(error, kind);
+    });
+  pending = { uri, deeplink: deeplinkFor(kind, uri), done };
+  pendingAt = Date.now();
+  return present(kind, pending);
+}
+
+export async function openJoeyQr() {
+  return openWcQr("joey");
+}
+
+export async function hasJoeySession() {
+  try {
+    const provider = await loadProvider();
+    return Boolean(adopt(provider));
+  } catch {
+    return false;
+  }
+}
+
+export async function readJoeySession() {
+  try {
+    const provider = await loadProvider();
+    const session = adopt(provider);
+    if (!session) return null;
+    return { address: approvedAccount(session, activeKind), topic: session.topic };
+  } catch {
+    return null;
+  }
+}
+
+export async function signJoeyQr(
+  from: string,
+  tx: { TransactionType: string } & Record<string, unknown>,
+  topic?: string,
+  kind?: WcKind,
+) {
+  const hashes = await signJoeyQrList(from, [tx], topic, kind);
+  return hashes[0] ?? "";
+}
+
+export async function signJoeyQrList(
+  from: string,
+  txs: Array<{ TransactionType: string } & Record<string, unknown>>,
+  topic?: string,
+  kind?: WcKind,
+) {
+  if (kind) activeKind = kind;
+  try {
+    return await signList(from, txs, topic);
+  } finally {
+    window.dispatchEvent(new CustomEvent("jungle-wallet-done"));
+  }
+}
+
+async function signList(from: string, txs: Array<{ TransactionType: string } & Record<string, unknown>>, topic?: string) {
+  const provider = await loadProvider();
+  const session = adopt(provider, topic);
+  const name = label();
+  if (!session) throw new Error(`Reconnect ${name} from the connect dialog, then try again.`);
+  if (approvedAccount(session, activeKind) !== from) throw new Error(`Reconnect ${name} from the connect dialog, then try again.`);
+  if (!txs.length) throw new Error("Nothing to approve.");
+  const plain = txs.map((tx) => cleanTx({ ...tx, Account: from }));
+  const hashes: string[] = [];
+  for (const tx of plain) {
+    try {
+      hashes.push(await signOne(provider, from, tx));
+    } catch (error) {
+      throw friendly(error);
+    }
+  }
+  return hashes;
+}
+
+async function signOne(provider: UniversalProvider, from: string, tx: { TransactionType: string } & Record<string, unknown>) {
+  const name = label();
+  const { latestOwnTx } = await import("@/lib/ledger");
+  const before = await latestOwnTx({ data: { account: from, type: tx.TransactionType } }).catch(() => ({ hash: "" }));
+  const pendingRequest = provider.request<{ tx_blob?: string; hash?: string; tx_json?: { hash?: string } } | boolean>(
+    {
+      method: "xrpl_signTransaction",
+      params: { tx_json: { ...tx, Account: from } },
+    },
+    "xrpl:0",
+  );
+  openWallet();
+  const result = await pendingRequest;
+  const hash = hashOf(result);
+  if (hash) return hash;
+  if (result && typeof result === "object" && result.tx_blob) {
+    const { submitSigned } = await import("@/lib/ledger");
+    const submitted = await submitSigned({ data: { txBlob: result.tx_blob } });
+    if (submitted.hash) return submitted.hash;
+  }
+  for (let i = 0; i < 6; i++) {
+    const found = await latestOwnTx({ data: { account: from, type: tx.TransactionType } }).catch(() => ({ hash: "" }));
+    if (found.hash && found.hash !== before.hash) return found.hash;
+    await new Promise((resolve) => window.setTimeout(resolve, 1500));
+  }
+  throw new Error(`Open ${name} and approve the request.`);
+}
+
+function hashOf(row: unknown) {
+  if (!row || typeof row !== "object") return "";
+  const hit = row as { hash?: unknown; tx_json?: unknown; result?: unknown };
+  for (const value of [hit.hash, nestedHash(hit.tx_json), nestedHash(hit.result)]) {
+    if (typeof value === "string" && /^[A-F0-9]{64}$/i.test(value)) return value.toUpperCase();
+  }
+  return "";
+}
+
+function nestedHash(value: unknown) {
+  if (!value || typeof value !== "object") return "";
+  const hash = (value as { hash?: unknown }).hash;
+  return typeof hash === "string" ? hash : "";
+}
+
+function cleanTx(tx: { TransactionType: string } & Record<string, unknown>) {
+  return Object.fromEntries(Object.entries(tx).filter(([, value]) => value !== undefined)) as {
+    TransactionType: string;
+  } & Record<string, unknown>;
+}
+
+function openWallet() {
+  const name = label();
+  const url = activeKind === "joey" ? "joey://settings/wc" : activeKind === "katz" ? "https://katzwallet.com" : "";
+  window.dispatchEvent(new CustomEvent("jungle-wallet", { detail: { name, url, qr: false } }));
+}
+
+export async function disconnectJoeyQr() {
+  pending = null;
+  const provider = providerPromise ? await providerPromise.catch(() => null) : null;
+  providerPromise = null;
+  if (!provider) return;
+  try {
+    adopt(provider);
+    if (provider.session) await provider.disconnect();
+  } catch {
+    /* The session was already closed. */
+  }
+}
+</code></pre>
+</section>
+<section data-file="src/lib/launch-feed.ts">
+<h2>src/lib/launch-feed.ts</h2>
+<pre><code>import { useSyncExternalStore } from "react";
+
+export type LaunchEvent = {
+  id: string;
+  kind: "lp" | "issuer";
+  currency: string;
+  issuer: string;
+  symbol: string;
+  born: number;
+};
+
+const DAY = 24 * 60 * 60 * 1000;
+const KEY = "jungle-launch-feed";
+let rows: LaunchEvent[] = [];
+const listeners = new Set<() => void>();
+let restored = false;
+
+function publish() {
+  const now = Date.now();
+  rows = rows
+    .filter((row) => now - row.born < DAY && now - row.born >= 0)
+    .sort((a, b) => b.born - a.born)
+    .slice(0, 40);
+  for (const listener of listeners) listener();
+  try {
+    localStorage.setItem(KEY, JSON.stringify(rows));
+  } catch {
+    /* the list still works for this tab */
+  }
+}
+
+export function restoreLaunchFeed() {
+  if (restored || typeof localStorage === "undefined") return;
+  restored = true;
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEY) || "[]") as LaunchEvent[];
+    if (Array.isArray(raw)) {
+      rows = raw.filter(
+        (row) =>
+          row &&
+          (row.kind === "lp" || row.kind === "issuer") &&
+          typeof row.born === "number" &&
+          typeof row.issuer === "string" &&
+          typeof row.currency === "string",
+      );
+    }
+  } catch {
+    /* ignore a bad cache */
+  }
+  publish();
+}
+
+export function addLaunch(event: Omit<LaunchEvent, "id">) {
+  restoreLaunchFeed();
+  const id = `${event.currency}:${event.issuer}`;
+  const prev = rows.find((row) => row.currency === event.currency && row.issuer === event.issuer);
+  if (prev) {
+    if (event.kind === "lp" && prev.kind !== "lp") {
+      rows = rows.map((row) => (row.id === prev.id ? { ...row, kind: "lp", born: event.born, symbol: event.symbol || row.symbol } : row));
+      publish();
+      return true;
+    }
+    return false;
+  }
+  const blank = event.currency ? rows.find((row) => row.issuer === event.issuer && row.currency === "") : undefined;
+  if (blank) {
+    rows = rows.map((row) => (row.id === blank.id ? { ...event, id, kind: event.kind } : row));
+    publish();
+    return true;
+  }
+  rows = [{ ...event, id }, ...rows];
+  publish();
+  return true;
+}
+
+export function useLaunchFeed() {
+  return useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => rows,
+    () => rows,
+  );
+}
+</code></pre>
+</section>
+<section data-file="src/lib/launch-risk.ts">
+<h2>src/lib/launch-risk.ts</h2>
+<pre><code>import { toast } from "sonner";
+import { noteLocal, screenIssuer } from "@/lib/banana";
+import { allTokens, marketStore, type TokenMeta } from "@/lib/market";
+
+const seen = new Set<string>();
+let started = false;
+let armed = false;
+let primed = false;
+
+export function armLaunchNotify(on: boolean) {
+  ensure();
+  armed = on;
+  if (!on) {
+    primed = false;
+    return;
+  }
+  primed = false;
+  prime();
+}
+
+function ensure() {
+  if (started || typeof window === "undefined") return;
+  started = true;
+  paintRotten();
+  marketStore.subscribe(() => {
+    paintRotten();
+    if (!armed) return;
+    if (!primed) {
+      prime();
+      return;
+    }
+    for (const token of allTokens()) {
+      if (!token.live) continue;
+      const id = pairKey(token);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (!(token.ageHours >= 0) || token.ageHours >= 24) continue;
+      toast(`${token.symbol} just launched`, {
+        description: "It's on Launch watch. Open it if you want to buy. Nothing is bought for you.",
+      });
+      screenIssuer(token.issuer);
+    }
+  });
+}
+
+function prime() {
+  const live = allTokens().filter((token) => token.live);
+  if (!live.length) return;
+  for (const token of live) seen.add(pairKey(token));
+  primed = true;
+}
+
+function pairKey(token: TokenMeta) {
+  return token.currency ? `${token.currency}:${token.issuer}` : token.symbol;
+}
+
+function paintRotten() {
+  for (const token of allTokens()) {
+    if (!token.rottenLinks?.length) continue;
+    noteLocal(token.issuer, {
+      flagged: true,
+      reasons: ["This wallet issued several tokens that each have almost no supply left."],
+      links: token.rottenLinks,
+    });
+  }
+}
+
+export function bootLaunchRisk() {
+  ensure();
+}
+</code></pre>
+</section>
+<section data-file="src/lib/ledger.ts">
+<h2>src/lib/ledger.ts</h2>
+<pre><code>import { createServerFn } from "@tanstack/react-start";
+import { FEE_DEST } from "@/lib/fees";
+
+const HOSTS = ["https://xrplcluster.com", "https://s1.ripple.com:51234"];
+
+const lsfRequireAuth = 0x00040000;
+const lsfGlobalFreeze = 0x00400000;
+const lsfAllowTrustLineClawback = 0x80000000;
+
+export type IssuerLink = { code: string; currency: string; issuer: string; why: string };
+
+export type IssuerReport = {
+  flagged: boolean;
+  reasons: string[];
+  links: IssuerLink[];
+};
+
+export type Tradable = {
+  code: string;
+  currency: string;
+  issuer: string;
+  launch: boolean;
+};
+
+export type WalletLine = { currency: string; issuer: string; balance: number; raw: string };
+
+export type WalletAssets = {
+  address: string;
+  xrp: number;
+  reserve: number;
+  total: number;
+  lines: WalletLine[];
+};
+
+type SwapStep = { currency?: string; issuer?: string; account?: string };
+type SwapSource = string | { currency: string; issuer: string; value: string } | null;
+type Issued = { code: string; currency: string; issuer: string; warning: string };
+
+export const latestOwnTx = createServerFn({ method: "POST" })
+  .validator((input: { account?: string; type?: string }) => {
+    const account = (input?.account ?? "").trim();
+    const type = (input?.type ?? "").trim();
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(account)) throw new Error("Bad account.");
+    if (!/^[A-Za-z]+$/.test(type)) throw new Error("Bad transaction.");
+    return { account, type };
+  })
+  .handler(async ({ data }) => {
+    const json = await rpc({
+      method: "account_tx",
+      params: [{ account: data.account, binary: false, limit: 20, forward: false }],
+    });
+    const rows = json?.result?.transactions;
+    if (!Array.isArray(rows)) return { hash: "" };
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const source = ((row.tx_json ?? row.tx ?? row) as Record<string, unknown>) ?? {};
+      if (source.TransactionType !== data.type || source.Account !== data.account) continue;
+      const meta = row.meta && typeof row.meta === "object" ? (row.meta as Record<string, unknown>) : undefined;
+      if (typeof meta?.TransactionResult === "string" && meta.TransactionResult !== "tesSUCCESS") continue;
+      const hash = typeof row.hash === "string" ? row.hash : typeof source.hash === "string" ? source.hash : "";
+      if (hash) return { hash };
+    }
+    return { hash: "" };
+  });
+
+export const verifyFeePayment = createServerFn({ method: "POST" })
+  .validator((input: { hash?: string; tag?: number; drops?: string; from?: string }) => {
+    const hash = (input?.hash ?? "").trim().toUpperCase();
+    const from = (input?.from ?? "").trim();
+    const drops = (input?.drops ?? "").trim();
+    const tag = Number(input?.tag ?? 0);
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(from)) throw new Error("Bad account.");
+    if (!/^\d+$/.test(drops)) throw new Error("Bad amount.");
+    if (!Number.isInteger(tag) || tag < 0) throw new Error("Bad tag.");
+    if (hash && !/^[A-F0-9]{64}$/.test(hash)) throw new Error("Bad hash.");
+    return { hash, from, drops, tag };
+  })
+  .handler(async ({ data }) => {
+    if (data.hash) {
+      const checked = await feeMatches(data.hash, data.from, data.drops, data.tag);
+      return checked ? { ok: true as const, hash: data.hash } : { ok: false as const, hash: "" };
+    }
+    const json = await rpc({
+      method: "account_tx",
+      params: [{ account: data.from, binary: false, limit: 20, forward: false }],
+    });
+    const rows = Array.isArray(json?.result?.transactions) ? json.result.transactions : [];
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const source = ((row.tx_json ?? row.tx ?? row) as Record<string, unknown>) ?? {};
+      if (source.TransactionType !== "Payment" || source.Account !== data.from) continue;
+      if (source.Destination !== FEE_DEST) continue;
+      if (Number(source.DestinationTag) !== data.tag) continue;
+      if (String(source.Amount) !== data.drops) continue;
+      const meta = row.meta && typeof row.meta === "object" ? (row.meta as Record<string, unknown>) : undefined;
+      if (typeof meta?.TransactionResult === "string" && meta.TransactionResult !== "tesSUCCESS") continue;
+      const hash = typeof row.hash === "string" ? row.hash : typeof source.hash === "string" ? source.hash : "";
+      if (hash) return { ok: true as const, hash };
+    }
+    return { ok: false as const, hash: "" };
+  });
+
+export const nextSequence = createServerFn({ method: "POST" })
+  .validator((input: { account?: string }) => {
+    const account = (input?.account ?? "").trim();
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(account)) throw new Error("Bad account.");
+    return { account };
+  })
+  .handler(async ({ data }) => {
+    const json = await rpcAny({ method: "account_info", params: [{ account: data.account, ledger_index: "current" }] });
+    const sequence = Number((asResult(json).account_data as { Sequence?: number } | undefined)?.Sequence);
+    if (!Number.isInteger(sequence) || sequence <= 0) throw new Error("Could not read the wallet sequence.");
+    return { sequence };
+  });
+
+export const submitSigned = createServerFn({ method: "POST" })
+  .validator((input: { txBlob?: string }) => {
+    const txBlob = (input?.txBlob ?? "").trim().toUpperCase();
+    if (!/^[A-F0-9]+$/.test(txBlob) || txBlob.length < 32 || txBlob.length > 20000) throw new Error("Bad signed transaction.");
+    return { txBlob };
+  })
+  .handler(async ({ data }) => {
+    const json = await rpcAny({ method: "submit", params: [{ tx_blob: data.txBlob }] });
+    const result = asResult(json);
+    if (typeof result.error === "string") {
+      throw new Error(typeof result.error_message === "string" ? result.error_message : "The ledger refused that transaction.");
+    }
+    const engine = typeof result.engine_result === "string" ? result.engine_result : "";
+    const txJson = result.tx_json as { hash?: string } | undefined;
+    const hash = (typeof txJson?.hash === "string" ? txJson.hash : "").toUpperCase();
+    const ok = engine === "tesSUCCESS" || engine.startsWith("ter") || engine === "tefPAST_SEQ" || engine === "tefALREADY";
+    if (!ok) throw new Error(typeof result.engine_result_message === "string" ? result.engine_result_message : engine || "The ledger refused that transaction.");
+    return { hash };
+  });
+
+export const tradeSettled = createServerFn({ method: "POST" })
+  .validator((input: { hash?: string }) => {
+    const hash = (input?.hash ?? "").trim().toUpperCase();
+    if (!/^[A-F0-9]{64}$/.test(hash)) throw new Error("Bad hash.");
+    return { hash };
+  })
+  .handler(async ({ data }) => {
+    const json = await rpcAny({ method: "tx", params: [{ transaction: data.hash, binary: false }] });
+    const result = asResult(json);
+    if (result.error) return { ok: false as const };
+    const meta = (result.meta ?? result.metaData) as { TransactionResult?: string; AffectedNodes?: unknown[] } | undefined;
+    if (meta?.TransactionResult && meta.TransactionResult !== "tesSUCCESS") return { ok: false as const };
+    if (!result.validated || meta?.TransactionResult !== "tesSUCCESS") return { ok: false as const };
+    if (result.TransactionType === "Batch" || result.TransactionType === "OfferCreate" || result.TransactionType === "Payment") {
+      return { ok: true as const };
+    }
+    return { ok: balancesMoved(meta?.AffectedNodes) };
+  });
+
+export const inspectIssuer = createServerFn({ method: "POST" })
+  .validator((input: { issuer?: string }): { issuer: string } => {
+    const issuer = (input?.issuer ?? "").trim();
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer)) throw new Error("Bad issuer.");
+    return { issuer };
+  })
+  .handler(async ({ data }): Promise<IssuerReport> => {
+    const hit = issuerCache.get(data.issuer);
+    if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.report;
+    const report = await buildIssuerReport(data.issuer);
+    issuerCache.set(data.issuer, { at: Date.now(), report });
+    return report;
+  });
+
+export const liveMarket = createServerFn({ method: "POST" })
+  .validator((input: { currency?: string; issuer?: string; account?: string }) => {
+    const currency = (input?.currency ?? "").trim();
+    const issuer = (input?.issuer ?? "").trim();
+    const account = (input?.account ?? "").trim();
+    if (!/^[A-Z0-9]{3}$/.test(currency) && !/^[A-Fa-f0-9]{40}$/.test(currency)) throw new Error("Bad currency.");
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer)) throw new Error("Bad issuer.");
+    if (account && !/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(account)) throw new Error("Bad account.");
+    return { currency: currency.toUpperCase(), issuer, account };
+  })
+  .handler(async ({ data }) => {
+    const asset = { currency: data.currency, issuer: data.issuer };
+    const [askBook, bidBook, info, lines, account, own] = await Promise.all([
+      rpcAny({ method: "book_offers", params: [{ taker_pays: { currency: "XRP" }, taker_gets: asset, limit: 14, ledger_index: "validated" }] }),
+      rpcAny({ method: "book_offers", params: [{ taker_gets: { currency: "XRP" }, taker_pays: asset, limit: 14, ledger_index: "validated" }] }),
+      rpcAny({ method: "amm_info", params: [{ asset: { currency: "XRP" }, asset2: asset, ledger_index: "validated" }] }),
+      data.account ? rpcAny({ method: "account_lines", params: [{ account: data.account, ledger_index: "validated", limit: 400 }] }) : Promise.resolve(null),
+      data.account ? rpcAny({ method: "account_info", params: [{ account: data.account, ledger_index: "validated" }] }) : Promise.resolve(null),
+      data.account ? rpcAny({ method: "account_offers", params: [{ account: data.account, ledger_index: "validated", limit: 100 }] }) : Promise.resolve(null),
+    ]);
+    const askOffer = asArray(asResult(askBook).offers)[0] as Record<string, unknown> | undefined;
+    const bidOffer = asArray(asResult(bidBook).offers)[0] as Record<string, unknown> | undefined;
+    const amm = readAmm(asResult(info));
+    let ask = askOffer ? priceFromOffer(askOffer, true) : 0;
+    let bid = bidOffer ? priceFromOffer(bidOffer, false) : 0;
+    if (amm && amm.token > 0) {
+      const mid = amm.xrp / amm.token;
+      if (!(ask > 0)) ask = mid;
+      if (!(bid > 0)) bid = mid;
+    }
+    return {
+      askXrp: ask,
+      bidXrp: bid,
+      amm,
+      lines: readLines(lines),
+      xrp: readXrp(account),
+      asks: bookLevels(askBook, true),
+      bids: bookLevels(bidBook, false),
+      offers: ownOffers(own, data.currency, data.issuer),
+    };
+  });
+
+export const walletHoldings = createServerFn({ method: "POST" })
+  .validator((input: { account?: string }) => {
+    const account = (input?.account ?? "").trim();
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(account)) throw new Error("Bad account.");
+    return { account };
+  })
+  .handler(async ({ data }): Promise<WalletAssets> => {
+    const [account, lines] = await Promise.all([
+      rpcAny({ method: "account_info", params: [{ account: data.account, ledger_index: "validated" }] }),
+      allLines(data.account),
+    ]);
+    const info = asResult(account);
+    if (info.error === "actNotFound") return { address: data.account, xrp: 0, reserve: 0, total: 0, lines: [] };
+    const row = info.account_data as { Balance?: string; OwnerCount?: number } | undefined;
+    const drops = Number(row?.Balance ?? 0);
+    const owners = Number(row?.OwnerCount ?? 0);
+    const reserveDrops = (1 + owners * 0.2) * 1_000_000;
+    return {
+      address: data.account,
+      xrp: Math.max(0, (drops - reserveDrops) / 1_000_000),
+      reserve: reserveDrops / 1_000_000,
+      total: Number.isFinite(drops) ? drops / 1_000_000 : 0,
+      lines,
+    };
+  });
+
+export const findSwap = createServerFn({ method: "POST" })
+  .validator((input: { from?: string; currency?: string; issuer?: string; side?: string; amount?: string }) => {
+    const from = (input?.from ?? "").trim();
+    const currency = (input?.currency ?? "").trim().toUpperCase();
+    const issuer = (input?.issuer ?? "").trim();
+    const side = input?.side === "sell" ? "sell" : "buy";
+    const amount = (input?.amount ?? "").trim();
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(from)) throw new Error("Bad account.");
+    if (!/^[A-Z0-9]{3}$/.test(currency) && !/^[A-F0-9]{40}$/.test(currency)) throw new Error("Bad currency.");
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer)) throw new Error("Bad issuer.");
+    if (!/^\d+(\.\d+)?$/.test(amount)) throw new Error("Bad amount.");
+    return { from, currency, issuer, side, amount };
+  })
+  .handler(async ({ data }): Promise<{ paths: SwapStep[][]; source: SwapSource }> => {
+    const empty = { paths: [] as SwapStep[][], source: null as SwapSource };
+    const destination_amount = data.side === "buy" ? { currency: data.currency, issuer: data.issuer, value: data.amount } : data.amount;
+    const source_currencies = data.side === "buy" ? [{ currency: "XRP" }] : [{ currency: data.currency, issuer: data.issuer }];
+    try {
+      const json = await rpcAny({
+        method: "ripple_path_find",
+        params: [{ source_account: data.from, destination_account: data.from, destination_amount, source_currencies, ledger_index: "validated" }],
+      });
+      const alt = asArray(asResult(json).alternatives)[0] as Record<string, unknown> | undefined;
+      if (!alt) return empty;
+      const paths = asArray(alt.paths_computed).map((path) =>
+        asArray(path).map((step) => {
+          const row = step && typeof step === "object" ? (step as Record<string, unknown>) : {};
+          const next: SwapStep = {};
+          if (typeof row.currency === "string") next.currency = row.currency;
+          if (typeof row.issuer === "string") next.issuer = row.issuer;
+          if (typeof row.account === "string") next.account = row.account;
+          return next;
+        }),
+      );
+      return { paths, source: swapSource(alt.source_amount) };
+    } catch {
+      return empty;
+    }
+  });
+
+export const inspectPair = createServerFn({ method: "POST" })
+  .validator((input: { currency?: string; issuer?: string }) => {
+    const currency = (input?.currency ?? "").trim().toUpperCase();
+    const issuer = (input?.issuer ?? "").trim();
+    if (!/^[A-Z0-9]{3}$/.test(currency) && !/^[A-F0-9]{40}$/.test(currency)) throw new Error("Bad currency.");
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer)) throw new Error("Bad issuer.");
+    return { currency, issuer };
+  })
+  .handler(async ({ data }) => {
+    const [info, amm] = await Promise.all([
+      rpcAny({ method: "account_info", params: [{ account: data.issuer, ledger_index: "validated" }] }),
+      rpcAny({ method: "amm_info", params: [{ asset: { currency: "XRP" }, asset2: { currency: data.currency, issuer: data.issuer }, ledger_index: "validated" }] }),
+    ]);
+    return { ok: true as const, warning: pairNotes(asResult(info), asResult(amm)) };
+  });
+
+export const findIssued = createServerFn({ method: "POST" })
+  .validator((input: { ticker?: string; issuer?: string }) => {
+    const ticker = (input?.ticker ?? "").trim();
+    const issuer = (input?.issuer ?? "").trim();
+    if (issuer && !/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer)) throw new Error("Bad issuer.");
+    if (ticker && !/^[A-Za-z0-9]{2,40}$/.test(ticker)) throw new Error("Bad ticker.");
+    return { ticker, issuer };
+  })
+  .handler(async ({ data }) => {
+    if (!data.issuer) return { ok: false as const, reason: "Add the issuer address.", tokens: [] as Issued[] };
+    if (data.ticker.toUpperCase() === "XRP") return { ok: false as const, reason: "XRP is the base asset, not an issued token.", tokens: [] as Issued[] };
+    const gate = await rpcAny({ method: "gateway_balances", params: [{ account: data.issuer, ledger_index: "validated" }] });
+    const raw = asResult(gate).obligations;
+    const tokens: Issued[] = [];
+    if (raw && typeof raw === "object") {
+      for (const [currency, amount] of Object.entries(raw as Record<string, unknown>)) {
+        if (tokens.length >= 12) break;
+        const code = currencyLabel(currency);
+        if (data.ticker) {
+          const want = data.ticker.toUpperCase();
+          const hex = safeCanonical(data.ticker);

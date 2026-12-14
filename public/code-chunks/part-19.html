@@ -1,0 +1,213 @@
+async function pullImage(url: string, headers: Record<string, string>) {
+  try {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(8_000), redirect: "follow" });
+    let host = "";
+    try {
+      host = new URL(res.url).hostname;
+    } catch {
+      return null;
+    }
+    if (!HOSTS.has(host)) return null;
+    if (res.status === 429 || res.status === 503) return "later" as const;
+    if (!res.ok) return null;
+    const type = (res.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!type.startsWith("image/") || type === "image/svg+xml") return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength < 32 || bytes.byteLength > 1_500_000) return null;
+    return { type, bytes };
+  } catch {
+    return null;
+  }
+}
+</code></pre>
+</section>
+<section data-file="src/routes/index.tsx">
+<h2>src/routes/index.tsx</h2>
+<pre><code>import { createFileRoute } from "@tanstack/react-router";
+import { Markets } from "@/components/dex/markets";
+
+export const Route = createFileRoute("/")({
+  component: Markets,
+});
+</code></pre>
+</section>
+<section data-file="src/routes/leaderboard.tsx">
+<h2>src/routes/leaderboard.tsx</h2>
+<pre><code>import { createFileRoute } from "@tanstack/react-router";
+import { RanksPage } from "@/components/dex/ranks";
+
+export const Route = createFileRoute("/leaderboard")({
+  component: RanksPage,
+});
+</code></pre>
+</section>
+<section data-file="src/routes/nfts.tsx">
+<h2>src/routes/nfts.tsx</h2>
+<pre><code>import { createFileRoute } from "@tanstack/react-router";
+import { NftPage } from "@/components/dex/nfts";
+
+export const Route = createFileRoute("/nfts")({
+  component: NftPage,
+});
+</code></pre>
+</section>
+<section data-file="src/routes/portfolio.tsx">
+<h2>src/routes/portfolio.tsx</h2>
+<pre><code>import { createFileRoute } from "@tanstack/react-router";
+import { PortfolioPage } from "@/components/dex/portfolio-page";
+
+export const Route = createFileRoute("/portfolio")({
+  component: PortfolioPage,
+});
+</code></pre>
+</section>
+<section data-file="src/routes/token.$symbol.tsx">
+<h2>src/routes/token.$symbol.tsx</h2>
+<pre><code>import { createFileRoute } from "@tanstack/react-router";
+import { TokenPage } from "@/components/dex/token-page";
+
+export const Route = createFileRoute("/token/$symbol")({
+  component: TokenRoute,
+});
+
+function TokenRoute() {
+  const { symbol } = Route.useParams();
+  return <TokenPage symbol={symbol} />;
+}
+</code></pre>
+</section>
+<section data-file="src/routes/u.$handle.tsx">
+<h2>src/routes/u.$handle.tsx</h2>
+<pre><code>import { createFileRoute } from "@tanstack/react-router";
+import { ProfilePage } from "@/components/dex/profile";
+
+export const Route = createFileRoute("/u/$handle")({
+  component: ProfileRoute,
+});
+
+function ProfileRoute() {
+  const { handle } = Route.useParams();
+  return <ProfilePage handle={handle} />;
+}
+</code></pre>
+</section>
+<section data-file="src/routes/whitepaper.tsx">
+<h2>src/routes/whitepaper.tsx</h2>
+<pre><code>import { createFileRoute } from "@tanstack/react-router";
+import { WhitepaperPage } from "@/components/dex/whitepaper";
+
+export const Route = createFileRoute("/whitepaper")({
+  component: WhitepaperPage,
+});
+</code></pre>
+</section>
+<section data-file="src/styles.css">
+<h2>src/styles.css</h2>
+<pre><code>@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans", "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+
+  --color-canvas: #05070b;
+  --color-paper: #0c1016;
+  --color-ink: #e7eef8;
+  --color-mist: #93a0b5;
+  --color-faint: #66758a;
+  --color-line: #1c2636;
+  --color-azure: #3b82f6;
+  --color-azure-2: #1d4ed8;
+  --color-navy: #000000;
+  --color-ice: #121a28;
+  --color-up: #3dd68c;
+  --color-down: #f07178;
+  --color-up-soft: #10261c;
+  --color-down-soft: #2a1418;
+
+  --text-2xs: 0.6875rem;
+  --text-2xs--line-height: 1rem;
+  --tracking-brand: 0.14em;
+
+  --radius-card: 0.25rem;
+}
+
+@utility num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background: var(--color-canvas);
+    color: var(--color-ink);
+  }
+  body {
+    margin: 0;
+    min-height: 100%;
+    background: var(--color-canvas);
+    color: var(--color-ink);
+    overflow-x: hidden;
+  }
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+  input,
+  textarea {
+    font-family: inherit;
+  }
+  ::selection {
+    background: #16325c;
+    color: var(--color-ink);
+  }
+}
+
+.live-dot {
+  animation: live-pulse 1.6s ease-in-out infinite;
+}
+
+.trend-tape {
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent, #000 12px, #000 calc(100% - 28px), transparent);
+}
+
+.trend-track {
+  animation: trend-rtl 40s linear infinite;
+}
+
+.trend-track:hover,
+.trend-track:focus-within {
+  animation-play-state: paused;
+}
+
+@keyframes trend-rtl {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+@keyframes live-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+</code></pre>
+</section>
+</body>
+</html>
+

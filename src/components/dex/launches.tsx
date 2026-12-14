@@ -1,16 +1,17 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { Modal, TokenMark } from "@/components/dex/bits";
+import { Modal, SlipControl, TokenMark } from "@/components/dex/bits";
 import { BananaMark } from "@/components/dex/banana";
 import { Button } from "@/components/ui/button";
 import { screenIssuer, useBanana } from "@/lib/banana";
 import { cn } from "@/lib/cn";
 import { useDesk } from "@/lib/desk";
-import { deskFeeXrp, FEE_DEST } from "@/lib/fees";
-import { formatAmt, formatCompactUsd, formatXrp, shortAddr } from "@/lib/format";
+import { deskFeeXrp, FEE_DEST, slipCap, slipKeep } from "@/lib/fees";
+import { formatCompactUsd, formatXrp, shortAddr } from "@/lib/format";
 import { findSwap, liveMarket, tradeSettled } from "@/lib/ledger";
-import { allTokens, useMarket, type TokenMeta } from "@/lib/market";
+import { useLaunchFeed, type LaunchEvent } from "@/lib/launch-feed";
+import { allTokens, useMarket } from "@/lib/market";
 import { refreshHoldings } from "@/lib/wallet-assets";
 import { submitConnectedList, walletName } from "@/lib/wallets";
 
@@ -25,19 +26,15 @@ export function LaunchWatch() {
   const setOn = useDesk((s) => s.setLaunchWatch);
   const hydrated = useDesk((s) => s.hydrated);
   useMarket();
+  const feed = useLaunchFeed();
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!on) return;
-    setNow(Date.now());
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [on]);
+  }, []);
 
-  const fresh = allTokens()
-    .filter((token) => token.live && token.born != null && now - token.born < DAY_MS)
-    .sort((a, b) => (b.born ?? 0) - (a.born ?? 0))
-    .slice(0, 20);
+  const fresh = launchRows(feed, now);
   const watchKey = fresh.map((token) => token.issuer).join(",");
 
   useEffect(() => {
@@ -78,59 +75,110 @@ export function LaunchWatch() {
           </div>
           <p className="mt-1 text-sm text-mist">
             {on
-              ? "On. A notice pops up when a new issuer shows up. Buy is your tap, not the desk's. A cobra chicken means the background check looks suspicious."
-              : "Off. Turn it on to get a notice when a token is issued, then buy it yourself."}
+              ? "On. Only the last 24 hours. A new LP or a new issuer address shows up here as soon as the ledger records it. Buy is your tap, not the desk's."
+              : "Alerts are off. New LPs and new issuer addresses from the last 24 hours still list here. Turn this on for a notice."}
           </p>
         </div>
       </div>
-      {on && (
-        <ul className="border-t border-line">
-          {fresh.length === 0 ? (
-            <li className="px-4 py-6 text-sm text-mist">No new issuers in the last day. Leave this on and a notice will show up with the next one.</li>
-          ) : (
-            fresh.map((token) => {
-              return <LaunchRow key={`${token.currency}:${token.issuer}`} token={token} now={now} />;
-            })
-          )}
-        </ul>
-      )}
+      <ul className="border-t border-line">
+        {fresh.length === 0 ? (
+          <li className="px-4 py-6 text-sm text-mist">No new LPs or issuers in the last 24 hours. The next one shows up here.</li>
+        ) : (
+          fresh.map((token) => {
+            return <LaunchRow key={`${token.kind}:${token.currency}:${token.issuer}`} token={token} now={now} />;
+          })
+        )}
+      </ul>
     </section>
   );
 }
 
-function LaunchRow({ token, now }: { token: TokenMeta; now: number }) {
+function LaunchRow({ token, now }: { token: LaunchRowModel; now: number }) {
   const [open, setOpen] = useState(false);
-  const age = token.born ? Math.max(0, now - token.born) : Math.max(0, token.ageHours * 3_600_000);
+  const age = Math.max(0, now - token.born);
+  const body = (
+    <>
+      <TokenMark symbol={token.symbol} />
+      <BananaMark issuer={token.issuer} />
+      <span className="min-w-0">
+        <span className="flex items-center gap-1.5">
+          <span className="truncate font-semibold">{token.symbol === "NEW" ? shortAddr(token.issuer) : token.symbol}</span>
+          <span className="shrink-0 text-2xs font-medium tracking-brand text-azure">{token.kind === "lp" ? "LP" : token.kind === "issuer" ? "ISSUER" : "NEW"}</span>
+          <span className="shrink-0 text-2xs font-medium text-up">{issuedLabel(age)}</span>
+        </span>
+        <span className="num block truncate text-2xs text-mist">
+          {shortAddr(token.issuer)}
+          {token.liquidityUsd > 0 ? ` · liq ${formatCompactUsd(token.liquidityUsd)}` : ""}
+        </span>
+      </span>
+    </>
+  );
   return (
     <li className="border-b border-line last:border-b-0">
       <div className="flex items-center gap-3 px-3 py-3 sm:px-4">
-        <Link to="/token/$symbol" params={{ symbol: token.symbol }} className="flex min-w-0 flex-1 items-center gap-2">
-          <TokenMark symbol={token.symbol} />
-          <BananaMark issuer={token.issuer} />
-          <span className="min-w-0">
-            <span className="flex items-center gap-1.5">
-              <span className="truncate font-semibold">{token.symbol}</span>
-              <span className="shrink-0 text-2xs font-medium text-up">{issuedLabel(age)}</span>
-            </span>
-            <span className="num block truncate text-2xs text-mist">
-              {shortAddr(token.issuer)} · liq {formatCompactUsd(token.liquidityUsd)}
-            </span>
-          </span>
-        </Link>
-        <Button className="shrink-0" onClick={() => setOpen(true)}>
-          Buy
-        </Button>
+        {token.currency ? (
+          <Link to="/token/$symbol" params={{ symbol: token.symbol }} className="flex min-w-0 flex-1 items-center gap-2">
+            {body}
+          </Link>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-2">{body}</div>
+        )}
+        {token.currency ? (
+          <Button className="shrink-0" onClick={() => setOpen(true)}>
+            Buy
+          </Button>
+        ) : null}
       </div>
-      <BuyNow open={open} token={token} onClose={() => setOpen(false)} />
+      {token.currency ? <BuyNow open={open} token={token} onClose={() => setOpen(false)} /> : null}
     </li>
   );
 }
 
-function BuyNow({ open, token, onClose }: { open: boolean; token: TokenMeta; onClose: () => void }) {
+type LaunchRowModel = {
+  kind: "lp" | "issuer" | "new";
+  currency: string;
+  issuer: string;
+  symbol: string;
+  born: number;
+  liquidityUsd: number;
+};
+
+function launchRows(feed: LaunchEvent[], now: number): LaunchRowModel[] {
+  const out = new Map<string, LaunchRowModel>();
+  for (const token of allTokens()) {
+    if (!token.live || token.born == null || now - token.born >= DAY_MS || now < token.born) continue;
+    out.set(`${token.currency ?? ""}:${token.issuer}`, {
+      kind: "new",
+      currency: token.currency ?? "",
+      issuer: token.issuer,
+      symbol: token.symbol,
+      born: token.born,
+      liquidityUsd: token.liquidityUsd,
+    });
+  }
+  for (const row of feed) {
+    if (row.kind !== "lp" && row.kind !== "issuer") continue;
+    if (now - row.born >= DAY_MS || now < row.born) continue;
+    const key = `${row.currency}:${row.issuer}`;
+    const prev = out.get(key);
+    out.set(key, {
+      kind: row.kind,
+      currency: row.currency,
+      issuer: row.issuer,
+      symbol: prev?.symbol && prev.symbol !== "NEW" ? prev.symbol : row.symbol,
+      born: row.born,
+      liquidityUsd: prev?.liquidityUsd ?? 0,
+    });
+  }
+  return [...out.values()].sort((a, b) => b.born - a.born).slice(0, 20);
+}
+
+function BuyNow({ open, token, onClose }: { open: boolean; token: LaunchRowModel; onClose: () => void }) {
   const linked = useDesk((s) => s.linked);
   const setSignIn = useDesk((s) => s.setSignIn);
   const report = useBanana(token.issuer);
   const [clip, setClip] = useState<(typeof CLIPS)[number]>(25);
+  const [slipPct, setSlipPct] = useState(2);
   const [busy, setBusy] = useState(false);
   const fee = deskFeeXrp(clip, "buy");
 
@@ -161,7 +209,7 @@ function BuyNow({ open, token, onClose }: { open: boolean; token: TokenMeta; onC
           LimitAmount: { currency: token.currency, issuer: token.issuer, value: "1000000000000000" },
         });
       }
-      steps.push(await marketBuy(linked.address, token.currency, token.issuer, clip, px));
+      steps.push(await marketBuy(linked.address, token.currency, token.issuer, clip, px, slipPct));
       if (fee > 0) {
         steps.push({
           TransactionType: "Payment",
@@ -217,8 +265,9 @@ function BuyNow({ open, token, onClose }: { open: boolean; token: TokenMeta; onC
           </button>
         ))}
       </div>
+      <SlipControl pct={slipPct} onChange={setSlipPct} />
       <p className="mt-3 text-sm text-mist">
-        Desk fee {formatXrp(fee, 6)} XRP (0.18%, max 4). Buys under 5 XRP pay none. About {formatAmt(clip > 0 ? clip : 0)} XRP out of the wallet.
+        Desk fee {formatXrp(fee, 6)} XRP (0.18%, max 4). Buys under 5 XRP pay none. The buy cancels if the price moves more than {Number.isInteger(slipPct) ? slipPct : slipPct.toFixed(1)}%.
       </p>
       <Button className="mt-4 w-full" disabled={busy} onClick={() => void buy()}>
         {busy ? "Waiting for your wallet…" : linked ? `Buy ${clip} XRP of ${token.symbol}` : "Connect to buy"}
@@ -227,13 +276,13 @@ function BuyNow({ open, token, onClose }: { open: boolean; token: TokenMeta; onC
   );
 }
 
-async function marketBuy(account: string, currency: string, issuer: string, spend: number, px: number) {
-  const slip = 0.98;
-  const tokens = (spend / px) * slip;
+async function marketBuy(account: string, currency: string, issuer: string, spend: number, px: number, slipPct: number) {
+  const keep = slipKeep(slipPct);
+  const tokens = (spend / px) * keep;
   const amount = iou(tokens);
   const found = await findSwap({ data: { from: account, currency, issuer, side: "buy", amount } });
   const need = typeof found.source === "string" && /^\d+$/.test(found.source) ? Number(found.source) : 0;
-  if (found.paths.length && need > 0 && need <= Math.round(spend * 1_000_000) * 1.02) {
+  if (found.paths.length && need > 0 && need <= Math.round(spend * 1_000_000 * slipCap(slipPct))) {
     return {
       TransactionType: "Payment" as const,
       Account: account,

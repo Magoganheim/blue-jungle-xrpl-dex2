@@ -94,6 +94,12 @@ function uid() {
   return Math.random().toString(36).slice(2, 10);
 }
 
+function forgetXaman() {
+  void import("@/lib/qr-connect")
+    .then((mod) => mod.closeXamanSession({ data: {} }))
+    .catch(() => undefined);
+}
+
 function ensureLine(state: Persisted, symbol: string): { ok: true; next: Persisted } | { ok: false; error: string } {
   if (state.trust.includes(symbol) || !state.wallet) return { ok: true, next: state };
   if (state.wallet.xrp < LINE) {
@@ -168,26 +174,27 @@ export const useDesk = create<Desk>()(
         const linked = {
           provider,
           address,
-          userToken: session?.userToken,
           appId: session?.appId,
           topic: session?.topic,
         };
         if (!cur.wallet) {
           set({
-            wallet: { address, xrp: START_XRP - BASE_RESERVE, reserve: BASE_RESERVE },
-            deposits: [{ id: uid(), amount: START_XRP, ts: Date.now(), label: "Activation" }],
+            wallet: { address, xrp: 0, reserve: 0 },
+            deposits: [],
             linked,
             signInOpen: false,
           });
-          return;
+        } else {
+          set({
+            wallet: { ...cur.wallet, address, xrp: 0, reserve: 0 },
+            deposits: cur.deposits.filter((row) => row.label !== "Activation"),
+            linked,
+            signInOpen: false,
+          });
         }
-        set({
-          wallet: { ...cur.wallet, address },
-          linked,
-          signInOpen: false,
-        });
+        if (provider !== "xaman") void forgetXaman();
       },
-      signOut: () =>
+      signOut: () => {
         set({
           wallet: null,
           trust: [],
@@ -199,7 +206,9 @@ export const useDesk = create<Desk>()(
           paidFees: [],
           signInOpen: false,
           depositOpen: false,
-        }),
+        });
+        void forgetXaman();
+      },
       deposit: (amount) => {
         const { wallet, deposits } = get();
         if (!wallet || !(amount > 0)) return;
@@ -509,6 +518,9 @@ export const useDesk = create<Desk>()(
       skipHydration: true,
       onRehydrateStorage: () => () => {
         const cur = useDesk.getState();
+        const linked = cur.linked
+          ? { provider: cur.linked.provider, address: cur.linked.address, appId: cur.linked.appId, topic: cur.linked.topic }
+          : null;
         const mapSym = (s: string) => (s === "AZURE" ? "BLUE" : s);
         const needs =
           Boolean(cur.holdings.AZURE) ||
@@ -516,7 +528,10 @@ export const useDesk = create<Desk>()(
           cur.watch.includes("AZURE") ||
           cur.orders.some((o) => o.symbol === "AZURE") ||
           cur.fills.some((f) => f.symbol === "AZURE");
-        if (!needs) return;
+        if (!needs) {
+          useDesk.setState({ linked });
+          return;
+        }
         const holdings = { ...cur.holdings };
         if (holdings.AZURE) {
           const next = holdings.BLUE;
@@ -531,6 +546,7 @@ export const useDesk = create<Desk>()(
           watch: [...new Set(cur.watch.map(mapSym))],
           orders: cur.orders.map((o) => (o.symbol === "AZURE" ? { ...o, symbol: "BLUE" } : o)),
           fills: cur.fills.map((f) => (f.symbol === "AZURE" ? { ...f, symbol: "BLUE" } : f)),
+          linked,
         });
       },
       partialize: (s) => ({
@@ -546,7 +562,9 @@ export const useDesk = create<Desk>()(
         blur: s.blur,
         launchWatch: s.launchWatch,
         deposits: s.deposits,
-        linked: s.linked,
+        linked: s.linked
+          ? { provider: s.linked.provider, address: s.linked.address, appId: s.linked.appId, topic: s.linked.topic }
+          : null,
         paidFees: s.paidFees,
       }),
     },

@@ -2,6 +2,24 @@ export const DESK_FEE_RATE = 0.0018;
 export const DESK_FEE_CAP_XRP = 4;
 export const DESK_FEE_FREE_BUY_XRP = 5;
 export const FEE_DEST = "rsrrvV8LPFsXdiJeMVK1Vbg9rTP6jjZgpB";
+export const DEFAULT_SLIP_PCT = 2;
+
+/** 0.1% to 50%, one decimal. Bad input falls back to 2%. */
+export function clampSlipPct(value: number) {
+  if (!Number.isFinite(value) || !(value > 0)) return DEFAULT_SLIP_PCT;
+  const clamped = Math.min(50, Math.max(0.1, value));
+  return Math.round(clamped * 10) / 10;
+}
+
+/** Share of the quoted amount a market order will still accept. 2% → 0.98. */
+export function slipKeep(pct: number) {
+  return 1 - clampSlipPct(pct) / 100;
+}
+
+/** How far a path quote may sit past the amount you typed. 2% → 1.02. */
+export function slipCap(pct: number) {
+  return 1 + clampSlipPct(pct) / 100;
+}
 
 export function deskFeeXrp(notionalXrp: number, side?: "buy" | "sell") {
   if (!(notionalXrp > 0) || !Number.isFinite(notionalXrp)) return 0;

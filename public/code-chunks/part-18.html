@@ -1,0 +1,1000 @@
+    tx_json: tx,
+  });
+  if (result.engine_result && result.engine_result !== "tesSUCCESS") {
+    throw new Error(result.engine_result_message || result.engine_result);
+  }
+  return result.hash;
+}
+
+async function handleBridge(data: { id: string; op: string; account?: string; tx?: Record<string, unknown>; xrp?: number }): Promise<BridgeResult> {
+  if (data.op === "connect") {
+    const address = await connectJoeyHere();
+    return { id: data.id, ok: true, address };
+  }
+  if (data.op === "sign" && data.account && data.tx && typeof data.tx.TransactionType === "string") {
+    const hash = await submitJoeyHere(data.account, data.tx as { TransactionType: string });
+    return { id: data.id, ok: true, hash };
+  }
+  if (data.op === "fee" && data.account && typeof data.xrp === "number") {
+    const attempt = await beginJoeyFee(data.account, data.xrp);
+    return { id: data.id, ok: true, attempt };
+  }
+  return { id: data.id, ok: false, message: "Joey could not read that request." };
+}
+
+function bridgeConnect() {
+  return askBridge({ op: "connect" }).then((result) => {
+    if (!result.address) throw new Error(result.message || "Joey did not share an account.");
+    return result.address;
+  });
+}
+
+let bridgeWindow: Window | null = null;
+let bridgeReady: Promise<void> | null = null;
+
+function askBridge(body: { op: string; account?: string; tx?: Record<string, unknown>; xrp?: number }) {
+  const popup = ensureBridge();
+  const id = crypto.randomUUID();
+  return new Promise<BridgeResult>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      cleanup();
+      reject(new Error("Joey took too long. Approve the prompt, or connect again."));
+    }, 180000);
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as BridgeResult & { source?: string; dir?: string };
+      if (!data || data.source !== BRIDGE || data.dir !== "res" || data.id !== id) return;
+      cleanup();
+      if (!data.ok) reject(new Error(data.message || "Joey did not finish."));
+      else resolve(data);
+    };
+    function cleanup() {
+      window.clearTimeout(timer);
+      window.removeEventListener("message", onMessage);
+    }
+    window.addEventListener("message", onMessage);
+    void bridgeReady?.then(() => {
+      popup.postMessage({ source: BRIDGE, dir: "req", id, ...body }, window.location.origin);
+      popup.focus();
+    }).catch((error: unknown) => {
+      cleanup();
+      reject(error instanceof Error ? error : new Error("Joey window did not load."));
+    });
+  });
+}
+
+function ensureBridge() {
+  if (bridgeWindow && !bridgeWindow.closed && bridgeReady) return bridgeWindow;
+  const url = new URL(window.location.href);
+  url.hash = "joey";
+  const popup = window.open(url.toString(), `jungle-joey-${Date.now()}`, "popup,width=440,height=680");
+  if (!popup) throw new Error("The browser blocked the Joey window. Allow popups, then connect again.");
+  bridgeWindow = popup;
+  bridgeReady = new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      window.removeEventListener("message", onReady);
+      reject(new Error("The Joey window did not load. Allow popups, then connect again."));
+    }, 20000);
+    const onReady = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as { source?: string; dir?: string };
+      if (!data || data.source !== BRIDGE || data.dir !== "ready") return;
+      window.clearTimeout(timer);
+      window.removeEventListener("message", onReady);
+      resolve();
+    };
+    window.addEventListener("message", onReady);
+  });
+  return popup;
+}
+
+async function loadJoey(timeoutMs: number) {
+  try {
+    return await waitForJoey({ timeoutMs });
+  } catch (error) {
+    if (error instanceof JoeyRpcError && error.code === JOEY_ERROR_CODES.DISCONNECTED) {
+      throw new Error("Joey isn’t in this browser. Install the extension, then connect again.");
+    }
+    throw friendlyJoey(error);
+  }
+}
+
+async function assertMainnet(joey: Awaited<ReturnType<typeof loadJoey>>) {
+  try {
+    const network = await joey.getNetwork();
+    if (network.chain !== "xrpl:0") throw new Error("Switch Joey to XRPL mainnet.");
+  } catch (error) {
+    if (error instanceof Error && error.message === "Switch Joey to XRPL mainnet.") throw error;
+    throw friendlyJoey(error);
+  }
+}
+
+function friendlyJoey(error: unknown) {
+  if (isUserRejection(error)) return new Error("You declined the request in Joey.");
+  const code = error instanceof JoeyRpcError ? error.code : codeOf(error);
+  if (code === JOEY_ERROR_CODES.LOCKED) return new Error("Unlock Joey, then try again.");
+  if (code === JOEY_ERROR_CODES.CHAIN_DISCONNECTED || code === JOEY_ERROR_CODES.UNRECOGNIZED_CHAIN) {
+    return new Error("Switch Joey to XRPL mainnet, then try again.");
+  }
+  if (code === JOEY_ERROR_CODES.UNAUTHORIZED) return new Error("Joey has not granted this site. Connect again.");
+  if (code === JOEY_ERROR_CODES.LIMIT_EXCEEDED) return new Error("Joey paused this site after repeated declines. Wait a moment, then try again.");
+  if (error instanceof Error && error.message) return error;
+  return new Error("Joey could not complete that.");
+}
+
+function unauthorized(error: unknown) {
+  return (error instanceof JoeyRpcError ? error.code : codeOf(error)) === JOEY_ERROR_CODES.UNAUTHORIZED;
+}
+
+function unsupportedMethod(error: unknown) {
+  const code = error instanceof JoeyRpcError ? error.code : codeOf(error);
+  if (code === JOEY_ERROR_CODES.UNSUPPORTED_METHOD) return true;
+  const message = error instanceof Error ? error.message : "";
+  return /unsupported|unknown method|method not found|-32601/i.test(message);
+}
+
+function codeOf(error: unknown) {
+  if (typeof error === "object" && error && "code" in error && typeof error.code === "number") return error.code;
+  return undefined;
+}
+
+function isFramed() {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function appIcon() {
+  if (typeof location === "undefined" || location.protocol !== "https:") return undefined;
+  return new URL("/favicon.png", location.origin).href;
+}
+
+function openExternal(url: string) {
+  const opened = window.open(url, "_blank");
+  if (!opened) return false;
+  opened.opener = null;
+  return true;
+}
+
+function waitForWallet(ms: number) {
+  return new Promise<void>((resolve) => {
+    const timer = window.setTimeout(() => {
+      document.removeEventListener("visibilitychange", wake);
+      resolve();
+    }, ms);
+    const wake = () => {
+      if (document.visibilityState !== "visible") return;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", wake);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", wake);
+  });
+}
+
+function trimXrp(xrp: number) {
+  return xrp.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+async function xAddressToClassic(value: string) {
+  const bytes = decodeBase58(value);
+  // 2 prefix + 20 account + flag + 4 tag + 4 reserved + 4 checksum.
+  if (!bytes || bytes.length !== 35 || !(await checksumOk(bytes))) return null;
+  if (bytes[0] !== 0x05 || bytes[1] !== 0x44) return null;
+  const flag = bytes[22];
+  if (flag !== 0 && flag !== 1) return null;
+  if (bytes[27] !== 0 || bytes[28] !== 0 || bytes[29] !== 0 || bytes[30] !== 0) return null;
+  if (flag === 0 && (bytes[23] !== 0 || bytes[24] !== 0 || bytes[25] !== 0 || bytes[26] !== 0)) return null;
+  const classic = new Uint8Array(25);
+  classic[0] = 0;
+  classic.set(bytes.slice(2, 22), 1);
+  classic.set(await doubleSha4(classic.slice(0, 21)), 21);
+  const address = encodeBase58(classic);
+  return (await isClassicAddress(address)) ? address : null;
+}
+
+async function checksumOk(bytes: Uint8Array) {
+  if (bytes.length < 5) return false;
+  const payload = bytes.slice(0, -4);
+  const check = bytes.slice(-4);
+  const hash = await doubleSha4(payload);
+  return check.every((b, i) => b === hash[i]);
+}
+
+async function doubleSha4(payload: Uint8Array) {
+  const first = new Uint8Array(await crypto.subtle.digest("SHA-256", payload as BufferSource));
+  const second = new Uint8Array(await crypto.subtle.digest("SHA-256", first));
+  return second.slice(0, 4);
+}
+
+function encodeBase58(bytes: Uint8Array) {
+  let zeros = 0;
+  while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
+  let n = 0n;
+  for (const b of bytes) n = n * 256n + BigInt(b);
+  let out = "";
+  while (n > 0n) {
+    out = ALPHABET[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  return "r".repeat(zeros) + out;
+}
+
+function decodeBase58(value: string) {
+  let zeros = 0;
+  while (zeros < value.length && value[zeros] === "r") zeros++;
+  let n = 0n;
+  for (const c of value) {
+    const i = ALPHABET.indexOf(c);
+    if (i < 0) return null;
+    n = n * 58n + BigInt(i);
+  }
+  const body: number[] = [];
+  while (n > 0n) {
+    body.push(Number(n % 256n));
+    n /= 256n;
+  }
+  body.reverse();
+  const out = new Uint8Array(zeros + body.length);
+  out.set(body, zeros);
+  return out;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/xaman-session.server.ts">
+<h2>src/lib/xaman-session.server.ts</h2>
+<pre><code>import { deleteCookie, getCookie, getRequestProtocol, setCookie } from "@tanstack/react-start/server";
+import { randomBytes } from "node:crypto";
+import { allowXamanTx } from "@/lib/sign-allowlist";
+
+const NEXT_QR = "https://services3.xmagnetic.org/ServicesAPI/NextQr";
+const USER_TOKEN = "https://api.xmagnetic.org/MagneticApi/UserToken";
+const XAMAN_TX = "https://services3.xmagnetic.org/ServicesAPI/XamanMethod";
+const XAMAN_STATUS = "https://services2.xmagnetic.org/ServicesAPI/CheckTransaction";
+const SESSION_COOKIE = "azure_desk_xaman";
+const PENDING_COOKIE = "azure_desk_xaman_open";
+const TX_COOKIE = "azure_desk_xaman_tx";
+
+type Mode = "own" | "shared";
+type Sealed =
+  | { kind: "pending"; uuid: string; appId: string; mode: Mode; exp: number }
+  | { kind: "session"; userToken: string; address: string; appId: string; mode: Mode; exp: number }
+  | { kind: "tx"; uuids: string[]; exp: number };
+
+function keys() {
+  const key = process.env.XAMAN_API_KEY?.trim() || process.env.XUMM_APIKEY?.trim() || "";
+  const secret = process.env.XAMAN_API_SECRET?.trim() || process.env.XUMM_APISECRET?.trim() || "";
+  if (!key || !secret) return null;
+  return { key, secret };
+}
+
+function xamanHeaders(auth: { key: string; secret: string }) {
+  return {
+    "content-type": "application/json",
+    accept: "application/json",
+    "x-api-key": auth.key,
+    "x-api-secret": auth.secret,
+  };
+}
+
+function classic(address: string) {
+  return /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(address) ? address : "";
+}
+
+function sealSecret() {
+  const fromEnv =
+    process.env.COOKIE_SECRET?.trim() ||
+    process.env.BETTER_AUTH_SECRET?.trim() ||
+    process.env.XAMAN_API_SECRET?.trim() ||
+    process.env.XUMM_APISECRET?.trim() ||
+    "";
+  if (fromEnv.length >= 16) return fromEnv;
+  const g = globalThis as { __xamanSeal?: string };
+  g.__xamanSeal ??= randomBytes(32).toString("hex");
+  return g.__xamanSeal;
+}
+
+function cookieOptions(maxAge: number) {
+  const secure = getRequestProtocol() === "https" || process.env.NODE_ENV === "production";
+  return { httpOnly: true, secure, sameSite: "strict" as const, path: "/", maxAge };
+}
+
+async function seal(body: Sealed) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sealSecret())),
+    { name: "AES-GCM" },
+    false,
+    ["encrypt"],
+  );
+  const iv = randomBytes(12);
+  const cipher = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(body))),
+  );
+  const packed = new Uint8Array(1 + iv.length + cipher.length);
+  packed[0] = 1;
+  packed.set(iv, 1);
+  packed.set(cipher, 13);
+  const encoded = Buffer.from(packed).toString("base64url");
+  if (body.kind === "session" && body.userToken.length >= 8 && encoded.includes(body.userToken)) {
+    throw new Error("Reconnect Xaman, then try again.");
+  }
+  return encoded;
+}
+
+async function openSeal(token: string | undefined): Promise<Sealed | null> {
+  if (!token) return null;
+  try {
+    const packed = Buffer.from(token, "base64url");
+    if (packed.length < 29 || packed[0] !== 1) return null;
+    const key = await crypto.subtle.importKey(
+      "raw",
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sealSecret())),
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"],
+    );
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: packed.subarray(1, 13) }, key, packed.subarray(13));
+    const parsed = JSON.parse(new TextDecoder().decode(plain)) as Sealed;
+    if (!parsed || (parsed.kind !== "pending" && parsed.kind !== "session" && parsed.kind !== "tx") || parsed.exp < Date.now()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function rememberPending(uuid: string, appId: string, mode: Mode) {
+  const sealed = await seal({ kind: "pending", uuid, appId, mode, exp: Date.now() + 10 * 60 * 1000 });
+  setCookie(PENDING_COOKIE, sealed, cookieOptions(10 * 60));
+}
+
+async function readPending() {
+  const row = await openSeal(getCookie(PENDING_COOKIE));
+  return row?.kind === "pending" ? row : null;
+}
+
+async function rememberSession(row: { userToken: string; address: string; appId: string; mode: Mode }) {
+  const sealed = await seal({ kind: "session", ...row, exp: Date.now() + 30 * 24 * 60 * 60 * 1000 });
+  setCookie(SESSION_COOKIE, sealed, cookieOptions(30 * 24 * 60 * 60));
+  deleteCookie(PENDING_COOKIE, cookieOptions(0));
+}
+
+async function readSession() {
+  const row = await openSeal(getCookie(SESSION_COOKIE));
+  if (row?.kind !== "session" || !row.userToken || !classic(row.address)) return null;
+  return row;
+}
+
+async function rememberTx(uuid: string) {
+  const current = await openSeal(getCookie(TX_COOKIE));
+  const prev = current?.kind === "tx" ? current.uuids : [];
+  const uuids = [...prev.filter((item) => item !== uuid), uuid].slice(-4);
+  const sealed = await seal({ kind: "tx", uuids, exp: Date.now() + 15 * 60 * 1000 });
+  setCookie(TX_COOKIE, sealed, cookieOptions(15 * 60));
+}
+
+async function readTxs() {
+  const row = await openSeal(getCookie(TX_COOKIE));
+  return row?.kind === "tx" ? row.uuids : [];
+}
+
+export function clearXamanCookies() {
+  const opts = cookieOptions(0);
+  deleteCookie(SESSION_COOKIE, opts);
+  deleteCookie(PENDING_COOKIE, opts);
+  deleteCookie(TX_COOKIE, opts);
+}
+
+async function createOwnSignIn(auth: { key: string; secret: string }) {
+  const res = await fetch("https://xumm.app/api/v1/platform/payload", {
+    method: "POST",
+    headers: xamanHeaders(auth),
+    body: JSON.stringify({
+      txjson: { TransactionType: "SignIn" },
+      custom_meta: { instruction: "Connect XRPL Jungle Dex. This does not move funds. Later transactions still need your approval." },
+      options: { submit: false, expire: 5 },
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return null;
+  const json = (await res.json()) as { uuid?: string };
+  return json.uuid ? json.uuid : null;
+}
+
+async function ownAccount(uuid: string) {
+  const auth = keys();
+  if (!auth) return { account: "", userToken: "", rejected: false };
+  const res = await fetch(`https://xumm.app/api/v1/platform/payload/${uuid}`, {
+    headers: xamanHeaders(auth),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return { account: "", userToken: "", rejected: false };
+  const json = (await res.json()) as {
+    meta?: { signed?: boolean; expired?: boolean; cancelled?: boolean };
+    response?: { account?: string; user?: string };
+  };
+  if (json.meta?.expired || json.meta?.cancelled) return { account: "", userToken: "", rejected: true };
+  return {
+    account: json.meta?.signed ? (json.response?.account ?? "") : "",
+    userToken: json.response?.user ?? "",
+    rejected: false,
+  };
+}
+
+export async function openConnect() {
+  const auth = keys();
+  if (auth) {
+    const uuid = await createOwnSignIn(auth).catch(() => null);
+    if (uuid) {
+      await rememberPending(uuid, "", "own");
+      return { uuid, mode: "own" as const };
+    }
+  }
+  const res = await fetch(NEXT_QR, { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error("Xaman sign-in did not open. Try again in a moment.");
+  const json = (await res.json()) as { uuid?: string; appId?: string };
+  if (!json.uuid || !json.appId) throw new Error("Xaman sign-in did not open.");
+  await rememberPending(json.uuid, json.appId, "shared");
+  return { uuid: json.uuid, mode: "shared" as const };
+}
+
+export async function pollConnect(uuid: string, mode: Mode) {
+  const pending = await readPending();
+  if (!pending || pending.uuid !== uuid || pending.mode !== mode) {
+    throw new Error("Reconnect Xaman, then try again.");
+  }
+  if (mode === "own") {
+    const row = await ownAccount(uuid).catch(() => ({ account: "", userToken: "", rejected: false }));
+    const address = classic(row.account);
+    if (address && row.userToken) await rememberSession({ userToken: row.userToken, address, appId: "", mode: "own" });
+    return { address, userToken: "" as const, appId: "" as const, rejected: row.rejected };
+  }
+  const url = `${USER_TOKEN}?uuid=${encodeURIComponent(uuid)}&APP_id=${encodeURIComponent(pending.appId)}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) return { address: "", userToken: "" as const, appId: "" as const, rejected: false };
+  const json = (await res.json()) as { wallet?: string; userToken?: string | null; appId?: string };
+  const address = classic(json.wallet ?? "");
+  const userToken = typeof json.userToken === "string" ? json.userToken : "";
+  if (address && userToken) {
+    await rememberSession({ userToken, address, appId: json.appId || pending.appId, mode: "shared" });
+  }
+  return { address, userToken: "" as const, appId: "" as const, rejected: false };
+}
+
+export async function pushTx(txJson: string) {
+  const session = await readSession();
+  if (!session) throw new Error("Reconnect Xaman, then try again.");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(txJson);
+  } catch {
+    throw new Error("Bad transaction.");
+  }
+  const txjson = allowXamanTx(parsed, session.address);
+  const auth = keys();
+  if (session.mode === "own") {
+    if (!auth) throw new Error("Xaman did not open a sign request.");
+    const res = await fetch("https://xumm.app/api/v1/platform/payload", {
+      method: "POST",
+      headers: xamanHeaders(auth),
+      body: JSON.stringify({
+        user_token: session.userToken,
+        txjson,
+        custom_meta: { instruction: "Approve this in Xaman. This site cannot move funds on its own." },
+        options: { submit: true, expire: 10 },
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error("Xaman did not open a sign request.");
+    const json = (await res.json()) as { uuid?: string; next?: { always?: string } };
+    if (!json.uuid) throw new Error("Xaman did not open a sign request.");
+    await rememberTx(json.uuid);
+    return { uuid: json.uuid, url: json.next?.always || `https://xumm.app/sign/${json.uuid}` };
+  }
+  const res = await fetch(XAMAN_TX, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({
+      txJson: JSON.stringify(txjson),
+      publicKey: session.appId,
+      user_token: session.userToken,
+      network: "MAINNET",
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) throw new Error("Xaman did not open a sign request.");
+  const json = (await res.json()) as { uuid?: string };
+  if (!json.uuid) throw new Error("Xaman did not open a sign request.");
+  await rememberTx(json.uuid);
+  return { uuid: json.uuid, url: `https://xumm.app/sign/${json.uuid}` };
+}
+
+export async function txDone(uuid: string): Promise<{ ok: boolean; rejected: boolean; hash?: string }> {
+  const session = await readSession();
+  const open = await readTxs();
+  if (!session || !open.includes(uuid)) return { ok: false, rejected: false };
+  const auth = keys();
+  if (session.mode === "own") {
+    if (!auth) return { ok: false, rejected: false };
+    const res = await fetch(`https://xumm.app/api/v1/platform/payload/${uuid}`, {
+      headers: xamanHeaders(auth),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return { ok: false, rejected: false };
+    const json = (await res.json()) as {
+      meta?: { signed?: boolean; expired?: boolean; cancelled?: boolean };
+      response?: { txid?: string };
+    };
+    if (json.meta?.expired || json.meta?.cancelled) return { ok: false, rejected: true };
+    if (json.meta?.signed) return { ok: true, rejected: false, hash: json.response?.txid || "" };
+    return { ok: false, rejected: false };
+  }
+  const url = `${XAMAN_STATUS}?uuid=${encodeURIComponent(uuid)}&APP_id=${encodeURIComponent(session.appId)}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) return { ok: false, rejected: false };
+  const body = (await res.json()) as unknown;
+  if (body === true) return { ok: true, rejected: false };
+  if (body === false) return { ok: false, rejected: true };
+  return { ok: false, rejected: false };
+}
+</code></pre>
+</section>
+<section data-file="src/routeTree.gen.ts">
+<h2>src/routeTree.gen.ts</h2>
+<pre><code>/* eslint-disable */
+
+// @ts-nocheck
+
+// noinspection JSUnusedGlobalSymbols
+
+// This file was automatically generated by TanStack Router.
+// You should NOT make any changes in this file as it will be overwritten.
+// Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
+
+import { Route as rootRouteImport } from './routes/__root'
+import { Route as IndexRouteImport } from './routes/index'
+import { Route as CafeImgRouteImport } from './routes/cafe-img'
+import { Route as LeaderboardRouteImport } from './routes/leaderboard'
+import { Route as NftsRouteImport } from './routes/nfts'
+import { Route as PortfolioRouteImport } from './routes/portfolio'
+import { Route as WhitepaperRouteImport } from './routes/whitepaper'
+import { Route as TokenSymbolRouteImport } from './routes/token.$symbol'
+import { Route as UHandleRouteImport } from './routes/u.$handle'
+import { Route as IconIssuerCurrencyRouteImport } from './routes/icon.$issuer.$currency'
+
+const IndexRoute = IndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CafeImgRoute = CafeImgRouteImport.update({
+  id: '/cafe-img',
+  path: '/cafe-img',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LeaderboardRoute = LeaderboardRouteImport.update({
+  id: '/leaderboard',
+  path: '/leaderboard',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const NftsRoute = NftsRouteImport.update({
+  id: '/nfts',
+  path: '/nfts',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const PortfolioRoute = PortfolioRouteImport.update({
+  id: '/portfolio',
+  path: '/portfolio',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const WhitepaperRoute = WhitepaperRouteImport.update({
+  id: '/whitepaper',
+  path: '/whitepaper',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TokenSymbolRoute = TokenSymbolRouteImport.update({
+  id: '/token/$symbol',
+  path: '/token/$symbol',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const UHandleRoute = UHandleRouteImport.update({
+  id: '/u/$handle',
+  path: '/u/$handle',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const IconIssuerCurrencyRoute = IconIssuerCurrencyRouteImport.update({
+  id: '/icon/$issuer/$currency',
+  path: '/icon/$issuer/$currency',
+  getParentRoute: () => rootRouteImport,
+} as any)
+
+export interface FileRoutesByFullPath {
+  '/': typeof IndexRoute
+  '/cafe-img': typeof CafeImgRoute
+  '/leaderboard': typeof LeaderboardRoute
+  '/nfts': typeof NftsRoute
+  '/portfolio': typeof PortfolioRoute
+  '/whitepaper': typeof WhitepaperRoute
+  '/token/$symbol': typeof TokenSymbolRoute
+  '/u/$handle': typeof UHandleRoute
+  '/icon/$issuer/$currency': typeof IconIssuerCurrencyRoute
+}
+export interface FileRoutesByTo {
+  '/': typeof IndexRoute
+  '/cafe-img': typeof CafeImgRoute
+  '/leaderboard': typeof LeaderboardRoute
+  '/nfts': typeof NftsRoute
+  '/portfolio': typeof PortfolioRoute
+  '/whitepaper': typeof WhitepaperRoute
+  '/token/$symbol': typeof TokenSymbolRoute
+  '/u/$handle': typeof UHandleRoute
+  '/icon/$issuer/$currency': typeof IconIssuerCurrencyRoute
+}
+export interface FileRoutesById {
+  __root__: typeof rootRouteImport
+  '/': typeof IndexRoute
+  '/cafe-img': typeof CafeImgRoute
+  '/leaderboard': typeof LeaderboardRoute
+  '/nfts': typeof NftsRoute
+  '/portfolio': typeof PortfolioRoute
+  '/whitepaper': typeof WhitepaperRoute
+  '/token/$symbol': typeof TokenSymbolRoute
+  '/u/$handle': typeof UHandleRoute
+  '/icon/$issuer/$currency': typeof IconIssuerCurrencyRoute
+}
+export interface FileRouteTypes {
+  fileRoutesByFullPath: FileRoutesByFullPath
+  fullPaths:
+    | '/'
+    | '/cafe-img'
+    | '/leaderboard'
+    | '/nfts'
+    | '/portfolio'
+    | '/whitepaper'
+    | '/token/$symbol'
+    | '/u/$handle'
+    | '/icon/$issuer/$currency'
+  fileRoutesByTo: FileRoutesByTo
+  to:
+    | '/'
+    | '/cafe-img'
+    | '/leaderboard'
+    | '/nfts'
+    | '/portfolio'
+    | '/whitepaper'
+    | '/token/$symbol'
+    | '/u/$handle'
+    | '/icon/$issuer/$currency'
+  id:
+    | '__root__'
+    | '/'
+    | '/cafe-img'
+    | '/leaderboard'
+    | '/nfts'
+    | '/portfolio'
+    | '/whitepaper'
+    | '/token/$symbol'
+    | '/u/$handle'
+    | '/icon/$issuer/$currency'
+  fileRoutesById: FileRoutesById
+}
+export interface RootRouteChildren {
+  IndexRoute: typeof IndexRoute
+  CafeImgRoute: typeof CafeImgRoute
+  LeaderboardRoute: typeof LeaderboardRoute
+  NftsRoute: typeof NftsRoute
+  PortfolioRoute: typeof PortfolioRoute
+  WhitepaperRoute: typeof WhitepaperRoute
+  TokenSymbolRoute: typeof TokenSymbolRoute
+  UHandleRoute: typeof UHandleRoute
+  IconIssuerCurrencyRoute: typeof IconIssuerCurrencyRoute
+}
+
+declare module '@tanstack/react-router' {
+  interface FileRoutesByPath {
+    '/': {
+      id: '/'
+      path: '/'
+      fullPath: '/'
+      preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/cafe-img': {
+      id: '/cafe-img'
+      path: '/cafe-img'
+      fullPath: '/cafe-img'
+      preLoaderRoute: typeof CafeImgRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/leaderboard': {
+      id: '/leaderboard'
+      path: '/leaderboard'
+      fullPath: '/leaderboard'
+      preLoaderRoute: typeof LeaderboardRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/nfts': {
+      id: '/nfts'
+      path: '/nfts'
+      fullPath: '/nfts'
+      preLoaderRoute: typeof NftsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/portfolio': {
+      id: '/portfolio'
+      path: '/portfolio'
+      fullPath: '/portfolio'
+      preLoaderRoute: typeof PortfolioRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/whitepaper': {
+      id: '/whitepaper'
+      path: '/whitepaper'
+      fullPath: '/whitepaper'
+      preLoaderRoute: typeof WhitepaperRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/token/$symbol': {
+      id: '/token/$symbol'
+      path: '/token/$symbol'
+      fullPath: '/token/$symbol'
+      preLoaderRoute: typeof TokenSymbolRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/u/$handle': {
+      id: '/u/$handle'
+      path: '/u/$handle'
+      fullPath: '/u/$handle'
+      preLoaderRoute: typeof UHandleRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/icon/$issuer/$currency': {
+      id: '/icon/$issuer/$currency'
+      path: '/icon/$issuer/$currency'
+      fullPath: '/icon/$issuer/$currency'
+      preLoaderRoute: typeof IconIssuerCurrencyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+  }
+}
+
+const rootRouteChildren: RootRouteChildren = {
+  IndexRoute: IndexRoute,
+  CafeImgRoute: CafeImgRoute,
+  LeaderboardRoute: LeaderboardRoute,
+  NftsRoute: NftsRoute,
+  PortfolioRoute: PortfolioRoute,
+  WhitepaperRoute: WhitepaperRoute,
+  TokenSymbolRoute: TokenSymbolRoute,
+  UHandleRoute: UHandleRoute,
+  IconIssuerCurrencyRoute: IconIssuerCurrencyRoute,
+}
+export const routeTree = rootRouteImport
+  ._addFileChildren(rootRouteChildren)
+  ._addFileTypes<FileRouteTypes>()
+
+import type { getRouter } from './router.tsx'
+import type { createStart } from '@tanstack/react-start'
+declare module '@tanstack/react-start' {
+  interface Register {
+    ssr: true
+    router: Awaited<ReturnType<typeof getRouter>>
+  }
+}
+</code></pre>
+</section>
+<section data-file="src/router.tsx">
+<h2>src/router.tsx</h2>
+<pre><code>import { createRouter } from "@tanstack/react-router";
+import { AppErrorComponent } from "@/lib/error-component";
+import { previewPathRewrite } from "@/lib/preview-path-prefix";
+import { routeTree } from "./routeTree.gen";
+
+export function getRouter() {
+  return createRouter({
+    routeTree,
+    rewrite: previewPathRewrite(),
+    defaultErrorComponent: AppErrorComponent,
+  });
+}
+</code></pre>
+</section>
+<section data-file="src/routes/__root.tsx">
+<h2>src/routes/__root.tsx</h2>
+<pre><code>import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
+import { AuthProvider } from "@/lib/auth/provider";
+import { PreviewHostBridge } from "@/components/preview-host-bridge";
+import { AppShell } from "@/components/dex/shell";
+import appCss from "../styles.css?url";
+
+/** Same host rules as og:image: public hostname only, never an IP or a Vercel system host. */
+function publicShareHost(value: string | undefined) {
+  const host = String(value ?? "")
+    .split(",")[0]
+    .trim()
+    .split(":")[0]
+    .toLowerCase();
+  if (!host || !/^[a-z0-9.-]+$/.test(host) || !host.includes(".")) return "";
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return "";
+  if (
+    host === "vercel.app" ||
+    host.endsWith(".vercel.app") ||
+    host === "vercel.com" ||
+    host.endsWith(".vercel.com")
+  ) {
+    return "";
+  }
+  return host;
+}
+
+function shareHost() {
+  return publicShareHost(import.meta.env.VITE_PUBLIC_HOSTNAME);
+}
+
+export const Route = createRootRoute({
+  head: () => {
+    const host = shareHost();
+    const xBanner = host ? `https://${host}/x-banner.jpg` : "";
+    return {
+      meta: [
+        { charSet: "utf-8" },
+        { name: "viewport", content: "width=device-width, initial-scale=1" },
+        { title: "XRPL Jungle Dex" },
+        {
+          name: "description",
+          content: "Live XRPL mainnet desk. Buys and sells sign in your wallet. The desk fee is 0.18%, capped at 4 XRP. Buys under 5 XRP pay none.",
+        },
+        { name: "theme-color", content: "#05070b" },
+        ...(xBanner ? [{ property: "x:game:image", content: xBanner }] : []),
+      ],
+      links: [
+        { rel: "preconnect", href: "https://fonts.googleapis.com" },
+        { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" as const },
+        {
+          rel: "stylesheet",
+          href: "https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap",
+        },
+        { rel: "icon", type: "image/png", href: "/favicon.png?v=bluey" },
+        { rel: "stylesheet", href: appCss },
+        { rel: "manifest", href: "/__grok/manifest.webmanifest" },
+        { rel: "apple-touch-icon", href: "/apple-touch-icon.png" },
+      ],
+    };
+  },
+  component: () => (
+    <html lang="en" suppressHydrationWarning>
+      <head>
+        <HeadContent />
+      </head>
+      <body>
+        <PreviewHostBridge />
+        <AuthProvider>
+          <AppShell>
+            <Outlet />
+          </AppShell>
+        </AuthProvider>
+        <Scripts />
+      </body>
+    </html>
+  ),
+});
+</code></pre>
+</section>
+<section data-file="src/routes/cafe-img.ts">
+<h2>src/routes/cafe-img.ts</h2>
+<pre><code>import { createFileRoute } from "@tanstack/react-router";
+
+const NAME = /^[a-z0-9-]+\.webp$/i;
+const cache = new Map<string, { at: number; type: string; bytes: Uint8Array | null }>();
+
+export const Route = createFileRoute("/cafe-img")({
+  server: {
+    handlers: {
+      GET: async ({ request }) => {
+        const name = new URL(request.url).searchParams.get("id")?.trim() ?? "";
+        if (!NAME.test(name)) return new Response(null, { status: 404 });
+        const image = await load(name);
+        if (!image) return new Response(null, { status: 404 });
+        const copy = new ArrayBuffer(image.bytes.byteLength);
+        new Uint8Array(copy).set(image.bytes);
+        return new Response(copy, {
+          headers: {
+            "content-type": image.type,
+            "cache-control": "public, max-age=7200",
+          },
+        });
+      },
+    },
+  },
+});
+
+async function load(name: string) {
+  const hit = cache.get(name);
+  if (hit && Date.now() - hit.at < (hit.bytes ? 7_200_000 : 45_000)) return hit.bytes ? { type: hit.type, bytes: hit.bytes } : null;
+  try {
+    const res = await fetch(`https://cdn.xrp.cafe/${name}`, {
+      headers: { accept: "image/webp,image/*", referer: "https://xrp.cafe/", "user-agent": "XRPLJungleDex/1.0" },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) {
+      cache.set(name, { at: Date.now(), type: "", bytes: null });
+      return null;
+    }
+    const type = (res.headers.get("content-type") ?? "image/webp").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!type.startsWith("image/")) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength < 32 || bytes.byteLength > 2_000_000) return null;
+    cache.set(name, { at: Date.now(), type, bytes });
+    return { type, bytes };
+  } catch {
+    return null;
+  }
+}
+</code></pre>
+</section>
+<section data-file="src/routes/icon.$issuer.$currency.ts">
+<h2>src/routes/icon.$issuer.$currency.ts</h2>
+<pre><code>import { createHash } from "node:crypto";
+import { createFileRoute } from "@tanstack/react-router";
+
+const OK = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+const HEX = /^[A-F0-9]{40}$/;
+const HOSTS = new Set(["xrpl.to", "api.xrpl.to"]);
+const cache = new Map<string, { at: number; type: string; bytes: Uint8Array | null }>();
+
+export const Route = createFileRoute("/icon/$issuer/$currency")({
+  server: {
+    handlers: {
+      GET: async ({ params }) => {
+        const issuer = params.issuer.trim();
+        const currency = params.currency.trim().toUpperCase();
+        if (!OK.test(issuer) || !HEX.test(currency)) return new Response(null, { status: 404 });
+        const image = await loadIcon(issuer, currency);
+        if (!image) return new Response(null, { status: 404 });
+        const copy = new ArrayBuffer(image.bytes.byteLength);
+        new Uint8Array(copy).set(image.bytes);
+        return new Response(copy, {
+          headers: {
+            "content-type": image.type,
+            "cache-control": "public, max-age=7200",
+          },
+        });
+      },
+    },
+  },
+});
+
+async function loadIcon(issuer: string, currency: string) {
+  const key = `${issuer}:${currency}`;
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < (hit.bytes ? 7_200_000 : 45_000)) return hit.bytes ? { type: hit.type, bytes: hit.bytes } : null;
+  const md5 = createHash("md5").update(`${issuer}_${currency}`).digest("hex");
+  const image = await xrplIcon(md5);
+  if (image === "later") return null;
+  if (image) {
+    cache.set(key, { at: Date.now(), type: image.type, bytes: image.bytes });
+    return image;
+  }
+  cache.set(key, { at: Date.now(), type: "", bytes: null });
+  return null;
+}
+
+async function xrplIcon(md5: string) {
+  const headers: Record<string, string> = {
+    accept: "image/webp,image/png,image/jpeg,image/*",
+    referer: "https://xrpl.to/",
+    "user-agent": "XRPLJungleDex/1.0",
+  };
+  const key = process.env.XRPL_TO_API_KEY?.trim();
+  if (key) {
+    const official = await pullImage(`https://api.xrpl.to/v1/thumb/${md5}?w=64`, { ...headers, "X-Api-Key": key });
+    if (official && official !== "later") return official;
+  }
+  return pullImage(`https://xrpl.to/api/proxy/api/thumb/${md5}?w=64`, headers);
+}
+

@@ -18,7 +18,14 @@ import { BananaMark } from "@/components/dex/banana";
 import { LiveTrade } from "@/components/dex/live-trade";
 import { pnlByToken } from "@/lib/pnl";
 
-const TFS: Tf[] = ["15m", "1H", "4H", "1D"];
+const TFS: Tf[] = ["1m", "15m", "1H", "4H", "1D"];
+const TAB_LABEL: Record<Tf, string> = {
+  "1m": "1 min",
+  "15m": "15 min",
+  "1H": "1H",
+  "4H": "4H",
+  "1D": "1D",
+};
 const SPANS = ["1h", "6h", "12h", "24h"] as const;
 type Span = (typeof SPANS)[number];
 
@@ -167,6 +174,7 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 const TF_QUERY: Record<Tf, { range: ChartRange; interval: ChartInterval; window: string }> = {
+  "1m": { range: "1D", interval: "1m", window: "90 min" },
   "15m": { range: "1D", interval: "15m", window: "Today" },
   "1H": { range: "7D", interval: "1h", window: "7 days" },
   "4H": { range: "1M", interval: "4h", window: "30 days" },
@@ -186,17 +194,17 @@ function ChartCard({ symbol, liveId }: { symbol: string; liveId: string }) {
   const waiting = Boolean(liveId) && !live;
   return (
     <section className="overflow-hidden border-t border-line pt-4">
-      <div className="flex items-center justify-between gap-3 px-1">
-        <p className="text-xs text-mist">{liveId ? `${query.window} · live USD candles` : "Price in USD"}</p>
-        <div className="flex rounded-full bg-canvas p-1">
+      <div className="flex items-center justify-between gap-2 px-1">
+        <p className="shrink-0 text-xs text-mist">{liveId ? `${query.window} · live USD candles` : "Price in USD"}</p>
+        <div className="flex min-w-0 max-w-full overflow-x-auto rounded-full bg-canvas p-1">
           {TFS.map((t) => (
             <button
               key={t}
               type="button"
               onClick={() => setTf(t)}
-              className={cn("h-8 border-b-2 px-3 text-xs font-semibold", tf === t ? "border-azure text-ink" : "border-transparent text-mist")}
+              className={cn("h-8 shrink-0 border-b-2 px-2.5 text-xs font-semibold", tf === t ? "border-azure text-ink" : "border-transparent text-mist")}
             >
-              {t}
+              {TAB_LABEL[t]}
             </button>
           ))}
         </div>

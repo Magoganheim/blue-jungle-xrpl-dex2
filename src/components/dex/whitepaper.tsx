@@ -2,31 +2,34 @@ import type { ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 
 const STAGE_ONE = [
-  "Trade any mainnet token from Joey or Xaman, on desktop and on the phone",
+  "Trade any mainnet token from Xaman, Joey, Katz, WalletConnect, GemWallet, or Crossmark",
+  "Top trending moves across the home screen, right to left",
   "Limit orders, filled from the live order book",
+  "Market orders with slippage you set, starting at 2%",
+  "Charts from 1 minute through 1 day",
   "New launch alerts. Nothing is bought for you",
   "Jeet and rug detection, marked with a cobra chicken",
   "Real-time data on every token: order book, charts, market cap, liquidity, and volume",
+  "Swap either side of a pool. The pool keeps its trading fee, and there is no desk fee",
   "No desk fee on a buy under 5 XRP",
   "0.18% desk fee on larger trades, capped at 4 XRP",
+  "Xaman is only asked to sign the desk's own transaction shapes",
   "Clickjack protection, so the desk cannot be framed by another site",
-  "Live quotes from the xrpl.to API",
+  "Live quotes and logos from the xrpl.to API",
+  "Published on the open web, including bluejungledex.com",
 ];
 
 const STAGE_TWO: { text: string; live: boolean }[] = [
-  { text: "Find token-to-token liquidity pools by two tickers or two issuer addresses", live: true },
   { text: "Base penetration testing", live: true },
   { text: "Bot swarm test", live: false },
-  { text: "Deposit into and withdraw from AMM positions", live: false },
-  { text: "Vote on AMM positions", live: false },
-  { text: "A public domain for the desk", live: false },
 ];
 
-const STAGE_THREE = [
-  "Buy, sell, and auction NFTs",
-  "Trade peer to peer",
-  "Collection price tracing",
-  "Auto-buy for floor sniping",
+const STAGE_THREE: { text: string; live: boolean }[] = [
+  { text: "Buy and sell NFTs for XRP", live: true },
+  { text: "Auction with an expiring bid or buy-now price", live: true },
+  { text: "Trade an NFT peer to peer with one address", live: true },
+  { text: "Collection price tracing", live: false },
+  { text: "Auto-buy for floor sniping", live: false },
 ];
 
 export function WhitepaperPage() {
@@ -49,14 +52,17 @@ export function WhitepaperPage() {
           XRPL Jungle Dex is a trading desk for tokens that live on the XRP Ledger mainnet. You use it to find a token, see what the market is doing, and, if you choose, buy or sell with a wallet you already control.
         </P>
         <P>
-          The app does not hold your keys and it does not hold your funds. Connecting Joey or Xaman shares the account you approve. Every later transaction still has to be approved by you, in that wallet app on the phone or in the browser extension. The site cannot move XRP or tokens on its own, and it does not receive your other accounts.
+          The app does not hold your keys and it does not hold your funds. You connect a wallet you already have: Xaman, Joey, Katz, WalletConnect, GemWallet, or Crossmark. Connecting shares the account you approve. It does not take a seed or a secret. Every later transaction still has to be approved by you, in that wallet. The site cannot move XRP or tokens on its own, and it does not receive your other accounts.
+        </P>
+        <P>
+          A Xaman sign-in is kept in a cookie the page cannot read. It is not saved with the rest of the page data. After you connect, Xaman is only asked to sign a transaction this desk built: a trade, a cancel, a trust line, the desk fee, a swap that pays you, a pool deposit, withdrawal, or vote, or an NFT offer, accept, or cancel. Anything else is refused before Xaman opens.
         </P>
       </Section>
 
       <Section title="2. What you can do">
         <H>Read the market</H>
         <P>
-          The home board lists tokens with a live price, change, market cap, liquidity, 24-hour volume, and age. You can sort by 24-hour movers, by age, and by market cap, and switch the board between trending, new, majors, verified, and mainnet. Quotes, logos, and descriptions refresh from xrpl.to. On a token page you can switch the chart between 1 hour, 6 hours, 12 hours, and 24 hours. The order book and a tape of recent buys and sells sit next to the quote.
+          The home screen opens on top trending. Those tokens move right to left. Each card shows the token, its price, the 24-hour change, and volume. New, majors, verified, and all are a table you can sort by 24-hour movers, by age, or by market cap. Quotes, logos, and descriptions refresh from xrpl.to. On a token page you can switch the chart between 1 minute, 15 minutes, 1 hour, 4 hours, and 1 day. The order book and a tape of recent buys and sells sit next to the quote. On a phone, the buy and sell ticket sits under the chart.
         </P>
         <H>Find a token</H>
         <P>
@@ -64,7 +70,7 @@ export function WhitepaperPage() {
         </P>
         <H>Trade</H>
         <P>
-          A market order takes the book that is there, with a slippage bound, and cancels if it does not cross. A limit order rests until the market reaches your price. You can click a level on the order book to fill the ticket. The first time you buy a token, the wallet is also asked to open a trust line. The ledger reserves about 0.2 XRP for it. Opening that line does not pay a desk fee.
+          A market order takes the book that is there, with a slippage you set. It starts at 2%. You can pick 0.5%, 1%, 2%, or 5%, or type your own from 0.1% to 50%. The order cancels if the price moves past that. A limit order rests until the market reaches your price. You can click a level on the order book to fill the ticket. The first time you buy a token, the wallet is also asked to open a no-ripple trust line. On Xaman, that limit is capped before the request opens. The ledger reserves about 0.2 XRP for the line. Opening it does not pay a desk fee.
         </P>
         <H>See what you hold</H>
         <P>
@@ -72,11 +78,15 @@ export function WhitepaperPage() {
         </P>
         <H>Watch new launches</H>
         <P>
-          Launch watch is off until you turn it on. While it is on, a new issuer shows up in the list and a notice appears. You buy it yourself. Nothing is purchased automatically. The desk checks the issuer in the background and marks a suspicious one with a cobra chicken.
+          Launch watch lists only the last 24 hours. A new liquidity pool, or a new issuer address, shows up as soon as the ledger records it. You buy it yourself. Nothing is purchased automatically. Turn alerts on if you want a notice. The desk checks the issuer in the background and marks a suspicious one with a cobra chicken.
         </P>
         <H>Look up a pool</H>
         <P>
-          The pools tab lists token-to-token liquidity pools. Search two tickers or two issuer addresses to find a pair, with each token's logo on the row. Depositing, withdrawing, and voting on those positions is still being finished. See stage two.
+          The pools tab lists token-to-token liquidity pools. Search two tickers, or a ticker and XRP, to find a pair. From a pool you can swap one asset for the other, the same way a pool trade works on xMagnetic: you see the amount you receive, the minimum after slippage, how much comes from the pool and how much from the order book, the price impact, and the pool fee. You can also deposit both assets or one asset, withdraw LP tokens or the whole position, and vote on the pool fee. Each of those is its own wallet approval. There is no desk fee on a pool move. The pool fee stays in the pool.
+        </P>
+        <H>Trade an NFT</H>
+        <P>
+          The NFTs page reads a collection from the issuer address. You can buy an open XRP listing, list one you hold, place an expiring bid, set an expiring buy-now price, or offer an NFT to a single address. A price of 0 on a peer offer transfers it. You approve each one in your wallet. An issuer royalty, when the NFT has one, is taken by the ledger from the sale.
         </P>
       </Section>
 
@@ -85,10 +95,11 @@ export function WhitepaperPage() {
           You type the amount you want to pay. The screen shows what you should receive, the current ask and bid, and the desk fee. Nothing is sent until you approve it in your wallet.
         </P>
         <Ul>
-          <Li>Joey on a phone opens the Joey app on the request that is waiting. If it does not come forward, tap Open Joey to approve at the top of the desk.</Li>
-          <Li>Joey in a desktop browser uses the Joey extension.</Li>
           <Li>Xaman on a phone receives a sign request you approve in the Xaman app. If Xaman already knows the account, it can push that request to the phone.</Li>
-          <Li>Xaman in a desktop browser uses the same sign request. You can open it from the desk.</Li>
+          <Li>Xaman in a desktop browser uses the same sign request. You can open it from the desk. The request was rebuilt on the server. Compare the amount, the token, and the destination with the ticket.</Li>
+          <Li>Joey and Katz on a phone open from a QR code. Joey on a desktop browser can use the Joey extension.</Li>
+          <Li>WalletConnect opens a QR code for an app that supports it.</Li>
+          <Li>GemWallet and Crossmark are desktop extensions. They open their own approval screen. On a phone, use Xaman, Joey, Katz, or WalletConnect.</Li>
         </Ul>
         <P>
           When the wallet can do it, the trade and the desk fee are one approval, so the fee cannot be skipped while the trade goes through. If the wallet cannot sign that combined request, it shows the trade first and the fee payment right after. You approve each one. A buy under 5 XRP has no fee payment attached.
@@ -143,7 +154,7 @@ export function WhitepaperPage() {
           The desk refuses to be embedded in another website's frame. A lookalike page cannot sit on top of Connect or the approve buttons and click them for you.
         </P>
         <P>
-          You can read markets without connecting anything. A buy or sell is a real ledger transaction and only happens after you approve it in Joey or Xaman. Check the wallet screen before you approve it. The amount, the token, and the destination of the desk fee should match what the desk just showed you.
+          You can read markets without connecting anything. A buy or sell is a real ledger transaction and only happens after you approve it in your wallet. Check that screen before you approve it. The amount, the token, and the destination of the desk fee should match what the desk just showed you. The fee address is rsrrvV8LPFsXdiJeMVK1Vbg9rTP6jjZgpB.
         </P>
       </Section>
 
@@ -154,12 +165,12 @@ export function WhitepaperPage() {
           <Li>It does not list only "good" tokens. Mainnet includes experiments, copies, and tokens with almost no liquidity.</Li>
           <Li>It is not a bank, and it cannot reverse a ledger transaction after it validates.</Li>
           <Li>The cobra chicken flag is not an audit.</Li>
-          <Li>It does not buy new launches for you, and it does not yet move AMM deposits, withdrawals, or votes.</Li>
+          <Li>It does not buy new launches for you.</Li>
         </Ul>
       </Section>
 
       <Section title="9. Roadmap">
-        <P>Stage one is the desk you can use now. Stage two is the work in front of that. Stage three is an NFT marketplace that is not built yet.</P>
+        <P>Stage one is the desk you can use now. Stage two is the work still in front of that. Stage three is the NFT desk. Collection price tracing and floor sniping are not built.</P>
         <H>Stage one. Live</H>
         <Ul>
           {STAGE_ONE.map((item) => (
@@ -179,12 +190,12 @@ export function WhitepaperPage() {
         <H>Stage three. NFT marketplace</H>
         <Ul>
           {STAGE_THREE.map((item) => (
-            <Li key={item}>
-              <Status live={false} /> {item}
+            <Li key={item.text}>
+              <Status live={item.live} /> {item.text}
             </Li>
           ))}
         </Ul>
-        <P>A later stage is a plan, not a feature. Nothing in stage two or stage three is a promise of a date.</P>
+        <P>A later item is a plan, not a feature. Nothing still marked in progress is a promise of a date.</P>
       </Section>
 
       <Section title="10. Risks, in plain words">
@@ -204,7 +215,7 @@ export function WhitepaperPage() {
           <Li>Trust line. Permission for your account to hold a token, with a reserve of about 0.2 XRP.</Li>
           <Li>Order book. The live bids and asks. A market order takes from it. A limit order joins it.</Li>
           <Li>Desk fee. 0.18% of a filled trade, capped at 4 XRP. Buys under 5 XRP pay none. Paid to the desk wallet when you approve it.</Li>
-          <Li>AMM. An automated pool that holds two tokens. Finding those pools is live. Moving a position is not finished.</Li>
+          <Li>AMM. An automated pool that holds two assets. You can look one up, swap one side for the other, deposit, withdraw, and vote on its fee. Each move waits for your wallet.</Li>
           <Li>Mainnet. The live XRP Ledger. A signed transaction is final once it validates.</Li>
         </Ul>
       </Section>

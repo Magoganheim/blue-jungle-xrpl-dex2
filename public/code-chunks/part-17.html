@@ -1,0 +1,1000 @@
+      issuer: unquote(fields.issuer),
+      name: unquote(fields.name),
+      desc: unquote(fields.desc),
+      icon: unquote(fields.icon),
+      banner: unquote(fields.banner || fields.header || fields.cover),
+      links: site ? [{ url: site, type: "website", title: "Website" }] : [],
+    };
+  });
+}
+
+function readFields(body: string) {
+  const fields: Record<string, string> = {};
+  for (const line of body.split("\n")) {
+    const match = /^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$/.exec(line);
+    if (!match) continue;
+    fields[match[1].toLowerCase()] = match[2].trim();
+  }
+  return fields;
+}
+
+function unquote(value: string | undefined) {
+  return (value ?? "").trim().replace(/^['"]|['"]$/g, "").trim();
+}
+
+function hexToText(hex: string) {
+  if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length % 2 !== 0) return "";
+  let text = "";
+  for (let i = 0; i < hex.length; i += 2) text += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+  return text.replace(/\0/g, "").trim();
+}
+
+function safeHost(domain: string) {
+  const host = domain.trim().replace(/^https?:\/\//i, "").split("/")[0]?.split(":")[0]?.toLowerCase() ?? "";
+  if (!host || host.length > 120 || !/^[a-z0-9.-]+$/.test(host) || !host.includes(".")) return "";
+  return host;
+}
+
+function sameCurrency(left: string, right: string) {
+  const a = left.trim().toUpperCase();
+  const b = right.trim().toUpperCase();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return hexToText(a).toUpperCase() === b || hexToText(b).toUpperCase() === a;
+}
+
+function httpsOnly(value: unknown) {
+  if (typeof value !== "string") return "";
+  const url = value.trim();
+  if (!url.startsWith("https://") || url.length > 400) return "";
+  return url;
+}
+
+function clip(value: unknown, max: number) {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  return text ? text.slice(0, max) : "";
+}
+
+function bannerFrom(value: unknown) {
+  return linksOf(value).find((link) => /banner|header|cover/i.test(link.type) || /banner|header|cover/i.test(link.title ?? ""))?.url ?? "";
+}
+
+function linksOf(value: unknown): TokenLink[] {
+  if (!Array.isArray(value)) return [];
+  const out: TokenLink[] = [];
+  for (const row of value) {
+    if (!row || typeof row !== "object") continue;
+    const raw = row as { url?: unknown; type?: unknown; title?: unknown };
+    const url = httpsOnly(raw.url);
+    if (!url) continue;
+    out.push({
+      url,
+      type: typeof raw.type === "string" && raw.type.trim() ? raw.type.trim() : "link",
+      title: typeof raw.title === "string" ? raw.title.trim() : undefined,
+    });
+  }
+  return out.slice(0, 8);
+}
+
+async function mapPool<T, R>(items: T[], size: number, task: (item: T) => Promise<R>) {
+  const out: R[] = [];
+  let cursor = 0;
+  async function worker() {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      out[index] = await task(items[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, () => worker()));
+  return out;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/qr-connect.ts">
+<h2>src/lib/qr-connect.ts</h2>
+<pre><code>import { createServerFn } from "@tanstack/react-start";
+
+export const openXamanConnect = createServerFn({ method: "POST" })
+  .validator(() => ({}))
+  .handler(async () => {
+    const { openConnect } = await import("@/lib/xaman-session.server");
+    return openConnect();
+  });
+
+export const pollXamanConnect = createServerFn({ method: "POST" })
+  .validator((input: { uuid?: string; mode?: string }) => {
+    const uuid = (input?.uuid ?? "").trim();
+    const mode = input?.mode === "own" ? "own" : "shared";
+    if (!/^[0-9a-f-]{36}$/i.test(uuid)) throw new Error("Bad sign-in.");
+    return { uuid, mode: mode as "own" | "shared" };
+  })
+  .handler(async ({ data }) => {
+    const { pollConnect } = await import("@/lib/xaman-session.server");
+    return pollConnect(data.uuid, data.mode);
+  });
+
+export const pushXamanTx = createServerFn({ method: "POST" })
+  .validator((input: { txJson?: string }) => {
+    const txJson = (input?.txJson ?? "").trim();
+    if (!txJson || txJson.length > 8000) throw new Error("Bad transaction.");
+    return { txJson };
+  })
+  .handler(async ({ data }) => {
+    const { pushTx } = await import("@/lib/xaman-session.server");
+    return pushTx(data.txJson);
+  });
+
+export const xamanTxDone = createServerFn({ method: "POST" })
+  .validator((input: { uuid?: string }) => {
+    const uuid = (input?.uuid ?? "").trim();
+    if (!/^[0-9a-f-]{36}$/i.test(uuid)) throw new Error("Bad sign request.");
+    return { uuid };
+  })
+  .handler(async ({ data }) => {
+    const { txDone } = await import("@/lib/xaman-session.server");
+    return txDone(data.uuid);
+  });
+
+export const closeXamanSession = createServerFn({ method: "POST" })
+  .validator(() => ({}))
+  .handler(async () => {
+    const { clearXamanCookies } = await import("@/lib/xaman-session.server");
+    clearXamanCookies();
+    return { ok: true as const };
+  });
+</code></pre>
+</section>
+<section data-file="src/lib/sign-allowlist.ts">
+<h2>src/lib/sign-allowlist.ts</h2>
+<pre><code>import { FEE_DEST } from "@/lib/fees";
+
+const ACCOUNT = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+const DROPS = /^[0-9]{1,16}$/;
+const IOC = 131072;
+const NO_RIPPLE = 131072;
+const FEE_CAP = 4_000_000n;
+const XRP_CAP = 100_000_000n * 1_000_000n;
+const TRUST_FLOOR = 1_000_000_000n;
+const TRUST_CAP = 1_000_000_000_000n;
+const TF_LP = 0x00010000;
+const TF_WITHDRAW_ALL = 0x00020000;
+const TF_SINGLE = 0x00080000;
+const TF_TWO = 0x00100000;
+
+export class AllowError extends Error {
+  constructor() {
+    super("That transaction is not one this desk can ask a wallet to sign.");
+    this.name = "AllowError";
+  }
+}
+
+function fail(): never {
+  throw new AllowError();
+}
+
+function account(value: unknown) {
+  if (typeof value !== "string" || !ACCOUNT.test(value)) fail();
+  return value;
+}
+
+function currency(value: unknown) {
+  if (typeof value !== "string") fail();
+  const text = value.trim();
+  if (text.toUpperCase() === "XRP") return "XRP";
+  if (/^[A-F0-9]{40}$/i.test(text)) return text.toUpperCase();
+  if (/^[A-Za-z0-9]{3}$/.test(text)) return text;
+  fail();
+}
+
+function drops(value: unknown, cap: bigint) {
+  if (typeof value !== "string" || !DROPS.test(value)) fail();
+  const n = BigInt(value);
+  if (n <= 0n || n > cap) fail();
+  return n.toString();
+}
+
+function iouValue(value: unknown) {
+  if (typeof value !== "string" || value.length < 1 || value.length > 40) fail();
+  if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) fail();
+  const [whole, frac = ""] = value.split(".");
+  if (whole.length > 17 || frac.length > 30) fail();
+  const sig = (whole.replace(/^0+/, "") + frac.replace(/0+$/, "")).replace(/^0+/, "");
+  if (sig.length < 1 || sig.length > 16) fail();
+  return value;
+}
+
+function iou(value: unknown, expect?: { currency: string; issuer: string }) {
+  if (!value || typeof value !== "object") fail();
+  const row = value as Record<string, unknown>;
+  if (Object.keys(row).some((key) => key !== "currency" && key !== "issuer" && key !== "value")) fail();
+  const code = currency(row.currency);
+  if (code === "XRP") fail();
+  const issuer = account(row.issuer);
+  if (expect && (expect.currency !== code || expect.issuer !== issuer)) fail();
+  return { currency: code, issuer, value: iouValue(row.value) };
+}
+
+function asset(value: unknown) {
+  if (!value || typeof value !== "object") fail();
+  const row = value as Record<string, unknown>;
+  const code = currency(row.currency);
+  if (code === "XRP") {
+    if (Object.keys(row).some((key) => key !== "currency")) fail();
+    return { currency: "XRP" as const };
+  }
+  if (Object.keys(row).some((key) => key !== "currency" && key !== "issuer")) fail();
+  return { currency: code, issuer: account(row.issuer) };
+}
+
+function amountFor(value: unknown, kind: ReturnType<typeof asset>) {
+  if (kind.currency === "XRP") return drops(value, XRP_CAP);
+  const issuer = "issuer" in kind ? kind.issuer : undefined;
+  if (!issuer) fail();
+  return iou(value, { currency: kind.currency, issuer });
+}
+
+function tag(value: unknown) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffffffff) fail();
+  return value;
+}
+
+function trustLimit(raw: string) {
+  const whole = iouValue(raw).split(".")[0]?.replace(/^0+/, "") || "0";
+  let limit = BigInt(whole);
+  if (limit < TRUST_FLOOR) limit = TRUST_FLOOR;
+  if (limit > TRUST_CAP) limit = TRUST_CAP;
+  return limit.toString();
+}
+
+function hop(value: unknown) {
+  if (!value || typeof value !== "object") fail();
+  const row = value as Record<string, unknown>;
+  const keys = Object.keys(row);
+  if (!keys.length || keys.some((key) => key !== "account" && key !== "currency" && key !== "issuer")) fail();
+  const next: { account?: string; currency?: string; issuer?: string } = {};
+  if ("account" in row) next.account = account(row.account);
+  if ("currency" in row) {
+    next.currency = currency(row.currency);
+    if (next.currency !== "XRP") {
+      if (!("issuer" in row)) fail();
+      next.issuer = account(row.issuer);
+    } else if ("issuer" in row) fail();
+  } else if ("issuer" in row) fail();
+  return next;
+}
+
+function paths(value: unknown) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 8) fail();
+  return value.map((path) => {
+    if (!Array.isArray(path) || path.length < 1 || path.length > 8) fail();
+    return path.map(hop);
+  });
+}
+
+function flags(value: unknown, allowed: number) {
+  if (value !== allowed) fail();
+  return allowed;
+}
+
+/**
+ * Rebuilds a transaction from the shapes this desk creates.
+ * Account is forced to the signed-in wallet. Destination, memos, and any other field the client adds are dropped.
+ */
+export function allowXamanTx(input: unknown, signer: string): Record<string, unknown> {
+  const owner = account(signer);
+  if (!input || typeof input !== "object" || Array.isArray(input)) fail();
+  const tx = input as Record<string, unknown>;
+  if (account(tx.Account) !== owner) fail();
+  const type = tx.TransactionType;
+
+  if (type === "Payment" && !tx.Paths && !tx.SendMax) {
+    return {
+      TransactionType: "Payment",
+      Account: owner,
+      Destination: account(FEE_DEST),
+      Amount: drops(tx.Amount, FEE_CAP),
+      ...(tx.DestinationTag == null ? {} : { DestinationTag: tag(tx.DestinationTag) }),
+    };
+  }
+
+  if (type === "Payment" && tx.Paths && tx.SendMax != null) {
+    const delivered = tx.Amount;
+    const max = tx.SendMax;
+    const deliveredDrops = typeof delivered === "string";
+    const maxDrops = typeof max === "string";
+    if (deliveredDrops && maxDrops) fail();
+    const amount = deliveredDrops ? drops(delivered, XRP_CAP) : iou(delivered);
+    const sendMax = maxDrops ? drops(max, XRP_CAP) : iou(max);
+    if (typeof amount !== "string" && typeof sendMax !== "string" && amount.currency === sendMax.currency && amount.issuer === sendMax.issuer) fail();
+    return {
+      TransactionType: "Payment",
+      Account: owner,
+      Destination: owner,
+      Amount: amount,
+      SendMax: sendMax,
+      Paths: paths(tx.Paths),
+    };
+  }
+
+  if (type === "TrustSet") {
+    flags(tx.Flags, NO_RIPPLE);
+    const limit = iou(tx.LimitAmount);
+    if (limit.issuer === owner) fail();
+    return {
+      TransactionType: "TrustSet",
+      Account: owner,
+      Flags: NO_RIPPLE,
+      LimitAmount: { currency: limit.currency, issuer: limit.issuer, value: trustLimit(limit.value) },
+    };
+  }
+
+  if (type === "OfferCreate") {
+    const pays = tx.TakerPays;
+    const gets = tx.TakerGets;
+    const paysDrops = typeof pays === "string";
+    const getsDrops = typeof gets === "string";
+    if (paysDrops === getsDrops) fail();
+    const built: Record<string, unknown> = {
+      TransactionType: "OfferCreate",
+      Account: owner,
+      TakerPays: paysDrops ? drops(pays, XRP_CAP) : iou(pays),
+      TakerGets: getsDrops ? drops(gets, XRP_CAP) : iou(gets),
+    };
+    if (tx.Flags != null) built.Flags = flags(tx.Flags, IOC);
+    return built;
+  }
+
+  if (type === "OfferCancel") {
+    if (typeof tx.OfferSequence !== "number" || !Number.isInteger(tx.OfferSequence) || tx.OfferSequence <= 0 || tx.OfferSequence > 0xffffffff) {
+      fail();
+    }
+    return { TransactionType: "OfferCancel", Account: owner, OfferSequence: tx.OfferSequence };
+  }
+
+  if (type === "AMMDeposit" || type === "AMMWithdraw" || type === "AMMVote") {
+    const one = asset(tx.Asset);
+    const two = asset(tx.Asset2);
+    if (one.currency === "XRP" && two.currency === "XRP") fail();
+    const base = { Account: owner, Asset: one, Asset2: two };
+    if (type === "AMMVote") {
+      if (typeof tx.TradingFee !== "number" || !Number.isInteger(tx.TradingFee) || tx.TradingFee < 0 || tx.TradingFee > 1000) fail();
+      return { TransactionType: "AMMVote", ...base, TradingFee: tx.TradingFee };
+    }
+    if (type === "AMMDeposit" && tx.Flags === TF_TWO) {
+      return { TransactionType: "AMMDeposit", ...base, Amount: amountFor(tx.Amount, one), Amount2: amountFor(tx.Amount2, two), Flags: TF_TWO };
+    }
+    if (type === "AMMDeposit" && tx.Flags === TF_SINGLE) {
+      if (typeof tx.Amount === "string") {
+        if (one.currency !== "XRP" && two.currency !== "XRP") fail();
+        return { TransactionType: "AMMDeposit", ...base, Amount: drops(tx.Amount, XRP_CAP), Flags: TF_SINGLE };
+      }
+      const row = iou(tx.Amount);
+      const matches =
+        ("issuer" in one && one.currency === row.currency && one.issuer === row.issuer) ||
+        ("issuer" in two && two.currency === row.currency && two.issuer === row.issuer);
+      if (!matches) fail();
+      return { TransactionType: "AMMDeposit", ...base, Amount: row, Flags: TF_SINGLE };
+    }
+    if (type === "AMMWithdraw" && tx.Flags === TF_LP) {
+      return { TransactionType: "AMMWithdraw", ...base, LPTokenIn: iou(tx.LPTokenIn), Flags: TF_LP };
+    }
+    if (type === "AMMWithdraw" && tx.Flags === TF_WITHDRAW_ALL) {
+      return { TransactionType: "AMMWithdraw", ...base, Flags: TF_WITHDRAW_ALL };
+    }
+  }
+
+  if (type === "NFTokenCreateOffer") return nftCreate(tx, owner);
+  if (type === "NFTokenAcceptOffer") return nftAccept(tx, owner);
+  if (type === "NFTokenCancelOffer") return nftCancel(tx, owner);
+
+  fail();
+}
+
+const NFT_ID = /^[A-F0-9]{64}$/;
+const TF_SELL_NFT = 1;
+const RIPPLE_EPOCH = 946684800;
+
+function nftId(value: unknown) {
+  if (typeof value !== "string" || !NFT_ID.test(value.toUpperCase())) fail();
+  return value.toUpperCase();
+}
+
+function xrpPrice(value: unknown, allowZero: boolean) {
+  if (typeof value !== "string" || !DROPS.test(value)) fail();
+  const n = BigInt(value);
+  if (n < 0n || n > XRP_CAP) fail();
+  if (n === 0n && !allowZero) fail();
+  return n.toString();
+}
+
+function rippleExpiry(value: unknown) {
+  if (typeof value !== "number" || !Number.isInteger(value)) fail();
+  const now = Math.floor(Date.now() / 1000) - RIPPLE_EPOCH;
+  if (value <= now + 30 || value > now + 366 * 24 * 3600) fail();
+  return value;
+}
+
+function nftCreate(tx: Record<string, unknown>, owner: string) {
+  const sell = tx.Flags === TF_SELL_NFT;
+  if (tx.Flags != null && tx.Flags !== TF_SELL_NFT && tx.Flags !== 0) fail();
+  const destination = tx.Destination == null ? "" : account(tx.Destination);
+  if (destination && destination === owner) fail();
+  const built: Record<string, unknown> = {
+    TransactionType: "NFTokenCreateOffer",
+    Account: owner,
+    NFTokenID: nftId(tx.NFTokenID),
+    Amount: xrpPrice(tx.Amount, sell && destination !== ""),
+  };
+  if (sell) built.Flags = TF_SELL_NFT;
+  else {
+    const holder = account(tx.Owner);
+    if (holder === owner) fail();
+    if (destination && destination !== holder) fail();
+    built.Owner = holder;
+  }
+  if (destination) built.Destination = destination;
+  if (tx.Expiration != null) built.Expiration = rippleExpiry(tx.Expiration);
+  return built;
+}
+
+function nftAccept(tx: Record<string, unknown>, owner: string) {
+  const sell = tx.NFTokenSellOffer;
+  const buy = tx.NFTokenBuyOffer;
+  if ((sell == null) === (buy == null)) fail();
+  if (sell != null && buy != null) fail();
+  return {
+    TransactionType: "NFTokenAcceptOffer",
+    Account: owner,
+    ...(sell != null ? { NFTokenSellOffer: nftId(sell) } : { NFTokenBuyOffer: nftId(buy) }),
+  };
+}
+
+function nftCancel(tx: Record<string, unknown>, owner: string) {
+  if (!Array.isArray(tx.NFTokenOffers) || tx.NFTokenOffers.length < 1 || tx.NFTokenOffers.length > 8) fail();
+  return { TransactionType: "NFTokenCancelOffer", Account: owner, NFTokenOffers: tx.NFTokenOffers.map(nftId) };
+}
+</code></pre>
+</section>
+<section data-file="src/lib/wallet-assets.ts">
+<h2>src/lib/wallet-assets.ts</h2>
+<pre><code>import { useSyncExternalStore } from "react";
+import { walletHoldings, type WalletAssets } from "@/lib/ledger";
+
+export type AssetSnap = WalletAssets & { at: number; loading: boolean };
+
+const empty: AssetSnap = { address: "", xrp: 0, reserve: 0, total: 0, lines: [], at: 0, loading: false };
+let snap: AssetSnap = empty;
+const listeners = new Set<() => void>();
+let timer = 0;
+let watching = "";
+let seq = 0;
+
+function emit(next: AssetSnap) {
+  snap = next;
+  for (const listener of listeners) listener();
+}
+
+async function load(address: string, ticket: number) {
+  try {
+    const row = await walletHoldings({ data: { account: address } });
+    if (ticket !== seq || watching !== address) return;
+    emit({ ...row, at: Date.now(), loading: false });
+  } catch {
+    if (ticket !== seq || watching !== address) return;
+    emit({ ...snap, address, loading: false });
+  }
+}
+
+export function watchWallet(address: string) {
+  if (typeof window === "undefined") return;
+  if (address === watching && (timer || !address)) return;
+  window.clearInterval(timer);
+  timer = 0;
+  watching = address;
+  seq += 1;
+  const ticket = seq;
+  if (!address) {
+    emit(empty);
+    return;
+  }
+  emit({ ...empty, address, loading: true });
+  void load(address, ticket);
+  timer = window.setInterval(() => void load(address, ticket), 15_000);
+}
+
+export function refreshHoldings() {
+  if (!watching) return;
+  void load(watching, seq);
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function useWalletAssets() {
+  return useSyncExternalStore(subscribe, () => snap, () => empty);
+}
+</code></pre>
+</section>
+<section data-file="src/lib/wallets.ts">
+<h2>src/lib/wallets.ts</h2>
+<pre><code>import { isJoeyAvailable, isUserRejection, JOEY_ERROR_CODES, JoeyRpcError, waitForJoey } from "@joeywallet/wallet-sdk";
+import { FEE_DEST, walletBatch, xrpToDrops } from "@/lib/fees";
+import { latestOwnTx, verifyFeePayment } from "@/lib/ledger";
+import { pushXamanTx, xamanTxDone } from "@/lib/qr-connect";
+
+const ALPHABET = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
+const APP_NAME = "XRPL Jungle Dex";
+const BRIDGE = "jungle-joey";
+
+export type WalletKind = "joey" | "xaman" | "gem" | "crossmark" | "katz" | "wc";
+
+export type WalletSession = { userToken?: string; appId?: string; topic?: string };
+
+export function walletName(provider?: string | null) {
+  if (provider === "joey") return "Joey";
+  if (provider === "xaman") return "Xaman";
+  if (provider === "gem") return "GemWallet";
+  if (provider === "crossmark") return "Crossmark";
+  if (provider === "katz") return "Katz";
+  if (provider === "wc") return "WalletConnect";
+  return "your wallet";
+}
+
+export type FeeAttempt = { tag: number; drops: string; from: string; hash?: string; url?: string; opened?: boolean };
+
+export class FeePending extends Error {
+  attempt: FeeAttempt;
+  constructor(message: string, attempt: FeeAttempt) {
+    super(message);
+    this.attempt = attempt;
+  }
+}
+
+type BridgeResult = { id: string; ok: boolean; address?: string; hash?: string; message?: string; attempt?: FeeAttempt };
+
+export async function isClassicAddress(address: string) {
+  if (!address.startsWith("r") || address.length < 25 || address.length > 35) return false;
+  const bytes = decodeBase58(address);
+  if (!bytes || bytes.length !== 25 || bytes[0] !== 0) return false;
+  return checksumOk(bytes);
+}
+
+/** Classic r-address, X-address, or either buried in a pasted line. */
+export async function readAccount(input: string) {
+  const text = input.trim();
+  const classics = text.match(/r[1-9A-HJ-NP-Za-km-z]{24,34}/g) ?? [];
+  for (const candidate of classics) {
+    if (await isClassicAddress(candidate)) return candidate;
+  }
+  const xs = text.match(/X[1-9A-HJ-NP-Za-km-z]{40,60}/g) ?? [];
+  for (const candidate of xs) {
+    const classic = await xAddressToClassic(candidate);
+    if (classic) return classic;
+  }
+  return null;
+}
+
+export function connectJoey(): Promise<string> {
+  if (typeof window === "undefined") return Promise.reject(new Error("Connect Joey in the browser."));
+  if (isJoeyPopup()) return connectJoeyHere();
+  if (isFramed() && !isJoeyAvailable()) return bridgeConnect();
+  return connectJoeyHere();
+}
+
+export async function restoreJoey() {
+  if (typeof window === "undefined" || isFramed() || isJoeyPopup()) return null;
+  try {
+    const joey = await loadJoey(1500);
+    const { accounts, chain } = await joey.connect({ silent: true });
+    const address = accounts[0]?.address;
+    if (!address || (chain && chain !== "xrpl:0")) return null;
+    return (await isClassicAddress(address)) ? address : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Runs inside the Joey popup. No-ops on the desk itself. */
+export function installJoeyBridge() {
+  if (typeof window === "undefined" || !isJoeyPopup()) return () => undefined;
+  const onMessage = (event: MessageEvent) => {
+    if (event.origin !== window.location.origin) return;
+    const data = event.data as { source?: string; dir?: string; id?: string; op?: string; account?: string; tx?: Record<string, unknown>; xrp?: number };
+    const id = data.id;
+    const op = data.op;
+    if (!data || data.source !== BRIDGE || data.dir !== "req" || !id || !op) return;
+    void handleBridge({ id, op, account: data.account, tx: data.tx, xrp: data.xrp })
+      .then((result) => window.opener?.postMessage({ source: BRIDGE, dir: "res", ...result }, window.location.origin))
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : "Joey did not finish.";
+        window.opener?.postMessage({ source: BRIDGE, dir: "res", id: data.id, ok: false, message }, window.location.origin);
+      });
+  };
+  window.addEventListener("message", onMessage);
+  window.opener?.postMessage({ source: BRIDGE, dir: "ready" }, window.location.origin);
+  return () => window.removeEventListener("message", onMessage);
+}
+
+export function isJoeyPopup() {
+  return typeof window !== "undefined" && window.location.hash === "#joey" && !!window.opener && window.opener !== window;
+}
+
+async function linkedSession(explicit?: WalletSession): Promise<WalletSession | undefined> {
+  const { useDesk } = await import("@/lib/desk");
+  const linked = useDesk.getState().linked;
+  const session = {
+    userToken: explicit?.userToken ?? linked?.userToken,
+    appId: explicit?.appId ?? linked?.appId,
+    topic: explicit?.topic ?? linked?.topic,
+  };
+  if (!session.userToken && !session.appId && !session.topic) return undefined;
+  return session;
+}
+
+export async function beginFeePayment(input: { provider: WalletKind; from: string; xrp: number; session?: WalletSession }): Promise<FeeAttempt> {
+  const session = await linkedSession(input.session);
+  if (input.provider === "xaman") return beginXamanFee(input.from, input.xrp);
+  if (input.provider === "katz" || input.provider === "wc" || (input.provider === "joey" && session?.topic)) {
+    const drops = xrpToDrops(input.xrp);
+    const tag = 1 + Math.floor(Math.random() * 0xfffffffe);
+    const hash = await submitConnected(
+      input.provider,
+      input.from,
+      { TransactionType: "Payment", Account: input.from, Destination: FEE_DEST, Amount: drops, DestinationTag: tag },
+      session,
+    );
+    return { tag, drops, from: input.from, hash };
+  }
+  if (input.provider === "gem" || input.provider === "crossmark") {
+    const drops = xrpToDrops(input.xrp);
+    const tag = 1 + Math.floor(Math.random() * 0xfffffffe);
+    const hash = await submitConnected(
+      input.provider,
+      input.from,
+      {
+        TransactionType: "Payment",
+        Account: input.from,
+        Destination: FEE_DEST,
+        Amount: drops,
+        DestinationTag: tag,
+      },
+      input.session,
+    );
+    return { tag, drops, from: input.from, hash };
+  }
+  if (isFramed() && !isJoeyAvailable() && !isJoeyPopup()) {
+    const result = await askBridge({ op: "fee", account: input.from, xrp: input.xrp });
+    if (!result.attempt) throw new Error(result.message || "Joey did not submit the desk fee.");
+    return result.attempt;
+  }
+  return beginJoeyFee(input.from, input.xrp);
+}
+
+/** Re-open a Xaman payment the browser blocked. A payment already opened is left alone. */
+export function presentFee(attempt: FeeAttempt) {
+  if (!attempt.url || attempt.hash || attempt.opened) return;
+  if (openExternal(attempt.url)) attempt.opened = true;
+}
+
+export async function finishFeePayment(attempt: FeeAttempt) {
+  for (let i = 0; i < 12; i++) {
+    const checked = await verifyFeePayment({
+      data: { hash: attempt.hash, tag: attempt.tag, drops: attempt.drops, from: attempt.from },
+    });
+    if (checked.ok) return checked.hash;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new FeePending(
+    attempt.hash
+      ? "Joey submitted the fee, but it is not validated yet. Check again — you will not be charged twice."
+      : "Approve the payment in Xaman, then check again. You will not be asked to pay a second time.",
+    attempt,
+  );
+}
+
+export async function submitJoey(from: string, tx: { TransactionType: string } & Record<string, unknown>) {
+  return submitConnected("joey", from, tx);
+}
+
+export async function submitConnectedList(
+  provider: WalletKind,
+  from: string,
+  txs: Array<{ TransactionType: string } & Record<string, unknown>>,
+  session?: WalletSession,
+) {
+  if (!txs.length) throw new Error("Nothing to approve.");
+  const prepared = txs.map((tx) => ({ ...tx, Account: typeof tx.Account === "string" ? tx.Account : from }));
+  const lines = prepared.filter((tx) => tx.TransactionType === "TrustSet");
+  const trades = prepared.filter((tx) => tx.TransactionType !== "TrustSet");
+  const hashes: string[] = [];
+  if (lines.length) hashes.push(...(await submitPrepared(provider, from, lines, session)));
+  if (trades.length) hashes.push(...(await submitPrepared(provider, from, trades, session)));
+  return hashes;
+}
+
+async function submitPrepared(
+  provider: WalletKind,
+  from: string,
+  prepared: Array<{ TransactionType: string } & Record<string, unknown>>,
+  session?: WalletSession,
+) {
+  const live = await linkedSession(session);
+  if (provider === "gem") {
+    const hashes: string[] = [];
+    for (const tx of prepared) hashes.push(await submitGem(tx));
+    return hashes;
+  }
+  if (provider === "crossmark") {
+    const hashes: string[] = [];
+    for (const tx of prepared) hashes.push(await submitCrossmark(tx));
+    return hashes;
+  }
+  if (provider === "xaman") {
+    const hashes: string[] = [];
+    for (const tx of prepared) hashes.push(await submitXaman(from, tx));
+    return hashes;
+  }
+  if (provider === "katz" || provider === "wc") {
+    const wc = await import("@/lib/joey-wc");
+    return wc.signJoeyQrList(from, prepared, live?.topic, provider);
+  }
+  if (provider === "joey" && (live?.topic || !isJoeyAvailable())) {
+    const joey = await import("@/lib/joey-wc");
+    if (live?.topic || (await joey.hasJoeySession())) return joey.signJoeyQrList(from, prepared, live?.topic, "joey");
+  }
+  if (isFramed() && !isJoeyAvailable() && !isJoeyPopup()) {
+    const hashes: string[] = [];
+    for (const tx of prepared) {
+      const result = await askBridge({ op: "sign", account: from, tx });
+      if (!result.hash) throw new Error(result.message || "Joey did not submit that transaction.");
+      hashes.push(result.hash);
+    }
+    return hashes;
+  }
+  return submitJoeyList(from, prepared);
+}
+
+export async function submitConnected(
+  provider: WalletKind,
+  from: string,
+  tx: { TransactionType: string } & Record<string, unknown>,
+  session?: WalletSession,
+) {
+  const txJson = { ...tx, Account: typeof tx.Account === "string" ? tx.Account : from };
+  const live = await linkedSession(session);
+  if (provider === "gem") return submitGem(txJson);
+  if (provider === "crossmark") return submitCrossmark(txJson);
+  if (provider === "xaman") return submitXaman(from, txJson);
+  if (provider === "katz" || provider === "wc") {
+    const wc = await import("@/lib/joey-wc");
+    return wc.signJoeyQr(from, txJson, live?.topic, provider);
+  }
+  if (provider === "joey" && (live?.topic || !isJoeyAvailable())) {
+    const joey = await import("@/lib/joey-wc");
+    if (live?.topic || (await joey.hasJoeySession())) return joey.signJoeyQr(from, txJson, live?.topic, "joey");
+  }
+  if (isFramed() && !isJoeyAvailable() && !isJoeyPopup()) {
+    const result = await askBridge({ op: "sign", account: from, tx: txJson });
+    if (!result.hash) throw new Error(result.message || "Joey did not submit that transaction.");
+    return result.hash;
+  }
+  return submitJoeyHere(from, txJson);
+}
+
+export async function connectGem() {
+  const gem = await import("@gemwallet/api");
+  const installed = await gem.isInstalled();
+  if (!installed.result?.isInstalled) throw new Error("Install GemWallet, then connect again.");
+  const network = await gem.getNetwork();
+  if (network.result?.chain && network.result.chain !== "XRPL") throw new Error("Switch GemWallet to XRPL mainnet.");
+  const socket = network.result?.websocket ?? "";
+  if (/altnet|devnet|testnet/i.test(socket)) throw new Error("Switch GemWallet to XRPL mainnet.");
+  const got = await gem.getAddress();
+  const address = got.result?.address ?? "";
+  if (!(await isClassicAddress(address))) throw new Error("GemWallet did not share an account.");
+  return address;
+}
+
+export async function connectCrossmark() {
+  const mod = await import("@crossmarkio/sdk");
+  const signed = await mod.default.async.signInAndWait();
+  const data = signed.response?.data;
+  if (data?.meta?.isRejected) throw new Error("Crossmark declined the sign-in.");
+  const raw = JSON.stringify(data?.network ?? {});
+  if (/altnet|devnet|testnet|xahau/i.test(raw)) throw new Error("Switch Crossmark to XRPL mainnet.");
+  const address = data?.address ?? "";
+  if (!(await isClassicAddress(address))) throw new Error("Crossmark did not share an account.");
+  return address;
+}
+
+async function submitGem(tx: { TransactionType: string } & Record<string, unknown>) {
+  const gem = await import("@gemwallet/api");
+  const submitted = await gem.submitTransaction({ transaction: tx as never });
+  const hash = submitted.result?.hash;
+  if (!hash) throw new Error("GemWallet did not submit that transaction.");
+  return hash;
+}
+
+async function submitCrossmark(tx: { TransactionType: string } & Record<string, unknown>) {
+  const mod = await import("@crossmarkio/sdk");
+  const signed = await mod.default.async.signAndSubmitAndWait(tx as never);
+  if (signed.response?.data?.meta?.isRejected) throw new Error("Crossmark declined the transaction.");
+  const resp = signed.response?.data?.resp as { result?: { hash?: string } } | undefined;
+  const hash = resp?.result?.hash;
+  if (!hash) throw new Error("Crossmark did not return a transaction hash.");
+  return hash;
+}
+
+async function submitXaman(
+  from: string,
+  tx: { TransactionType: string } & Record<string, unknown>,
+) {
+  const before = await latestOwnTx({ data: { account: from, type: tx.TransactionType } });
+  const pushed = await pushXamanTx({ data: { txJson: JSON.stringify(tx) } });
+  const url = pushed.url || `https://xumm.app/sign/${pushed.uuid}`;
+  window.dispatchEvent(new CustomEvent("jungle-wallet", { detail: { name: "Xaman", url } }));
+  try {
+  let signed = false;
+  let signedHash = "";
+  for (let i = 0; i < 90; i++) {
+    const done = await xamanTxDone({ data: { uuid: pushed.uuid } });
+    if (done.rejected) throw new Error("Xaman declined the transaction.");
+    if (done.ok) {
+      signed = true;
+      signedHash = done.hash ?? "";
+      break;
+    }
+    await waitForWallet(2000);
+  }
+  if (!signed) throw new Error("Open Xaman and approve the request, then try again if it did not land.");
+  if (signedHash) return signedHash;
+  for (let i = 0; i < 8; i++) {
+    const found = await latestOwnTx({ data: { account: from, type: tx.TransactionType } });
+    if (found.hash && found.hash !== before.hash) return found.hash;
+    await waitForWallet(1500);
+  }
+  throw new Error("Xaman signed, but the transaction is not on the ledger yet.");
+  } finally {
+    window.dispatchEvent(new CustomEvent("jungle-wallet-done"));
+  }
+}
+
+async function connectJoeyHere() {
+  const joey = await loadJoey(8000);
+  try {
+    const result = await joey.connect({
+      chain: "xrpl:0",
+      name: APP_NAME,
+      ...(appIcon() ? { icon: appIcon() } : {}),
+    });
+    const address = result.accounts[0]?.address;
+    if (!address) throw new Error("Joey did not share an account.");
+    let chain = result.chain;
+    if (!chain) chain = (await joey.getNetwork().catch(() => null))?.chain ?? null;
+    if (chain !== "xrpl:0") throw new Error("Switch Joey to XRPL mainnet, then connect again.");
+    if (!(await isClassicAddress(address))) throw new Error("Joey returned an address this desk cannot use.");
+    return address;
+  } catch (error) {
+    throw friendlyJoey(error);
+  }
+}
+
+async function beginJoeyFee(from: string, xrp: number) {
+  const drops = xrpToDrops(xrp);
+  const tag = 1 + Math.floor(Math.random() * 0xfffffffe);
+  const attempt: FeeAttempt = { tag, drops, from };
+  const joey = await loadJoey(8000);
+  await assertMainnet(joey);
+  try {
+    const result = await joey.signAndSubmitTransaction({
+      account: from,
+      chain: "xrpl:0",
+      tx_json: {
+        TransactionType: "Payment",
+        Account: from,
+        Destination: FEE_DEST,
+        Amount: drops,
+        DestinationTag: tag,
+      },
+    });
+    if (result.engine_result && result.engine_result !== "tesSUCCESS") {
+      throw new Error(result.engine_result_message || result.engine_result);
+    }
+    return { ...attempt, hash: result.hash };
+  } catch (error) {
+    throw friendlyJoey(error);
+  }
+}
+
+async function beginXamanFee(from: string, xrp: number) {
+  const drops = xrpToDrops(xrp);
+  const tag = 1 + Math.floor(Math.random() * 0xfffffffe);
+  const amount = trimXrp(xrp);
+  const url = `https://xaman.app/detect/request:${FEE_DEST}?amount=${encodeURIComponent(amount)}&network=XRPL&dt=${tag}`;
+  const attempt: FeeAttempt = { tag, drops, from, url, opened: false };
+  window.dispatchEvent(new CustomEvent("jungle-wallet", { detail: { name: "Xaman", url } }));
+  return attempt;
+}
+
+async function submitJoeyList(from: string, txs: Array<{ TransactionType: string } & Record<string, unknown>>) {
+  const joey = await loadJoey(8000);
+  await assertMainnet(joey);
+  try {
+    return await signBulk(joey, from, txs);
+  } catch (error) {
+    if (!unauthorized(error)) throw friendlyJoey(error);
+    try {
+      await joey.connect({ chain: "xrpl:0", name: APP_NAME, ...(appIcon() ? { icon: appIcon() } : {}) });
+    } catch (connectError) {
+      throw friendlyJoey(connectError);
+    }
+    return signBulk(joey, from, txs);
+  }
+}
+
+async function signBulk(joey: Awaited<ReturnType<typeof loadJoey>>, from: string, txs: Array<{ TransactionType: string } & Record<string, unknown>>) {
+  if (txs.length === 1) return [await signOnce(joey, from, txs[0]!)];
+  if (typeof joey.signTransactionBulk === "function") {
+    try {
+      const result = await joey.signTransactionBulk({
+        account: from,
+        chain: "xrpl:0",
+        autofill: true,
+        submit: true,
+        tx_list: txs.map((tx) => ({ tx_json: tx })),
+      });
+      const hashes = result.map((row) => row.hash).filter((hash): hash is string => Boolean(hash));
+      if (hashes.length !== txs.length) throw new Error("Approve the trade and the desk fee in Joey, then try again only if neither landed.");
+      for (const row of result) {
+        if (row.engine_result && row.engine_result !== "tesSUCCESS" && !row.engine_result.startsWith("ter")) {
+          throw new Error(row.engine_result_message || row.engine_result);
+        }
+      }
+      return hashes;
+    } catch (error) {
+      if (isUserRejection(error) || unauthorized(error) || !unsupportedMethod(error)) throw error;
+    }
+  }
+  if (txs.length <= 8 && joey.supportsBatch()) {
+    try {
+      return [await signOnce(joey, from, walletBatch(from, txs))];
+    } catch (error) {
+      if (isUserRejection(error) || unauthorized(error) || !unsupportedMethod(error)) throw error;
+    }
+  }
+  const hashes: string[] = [];
+  for (const tx of txs) hashes.push(await signOnce(joey, from, tx));
+  return hashes;
+}
+
+async function submitJoeyHere(from: string, tx: { TransactionType: string } & Record<string, unknown>) {
+  const joey = await loadJoey(8000);
+  await assertMainnet(joey);
+  const txJson = { ...tx, Account: typeof tx.Account === "string" ? tx.Account : from };
+  try {
+    const result = await signOnce(joey, from, txJson);
+    return result;
+  } catch (error) {
+    if (!unauthorized(error)) throw friendlyJoey(error);
+    try {
+      await joey.connect({ chain: "xrpl:0", name: APP_NAME, ...(appIcon() ? { icon: appIcon() } : {}) });
+    } catch (connectError) {
+      throw friendlyJoey(connectError);
+    }
+    try {
+      return await signOnce(joey, from, txJson);
+    } catch (retryError) {
+      throw friendlyJoey(retryError);
+    }
+  }
+}
+
+async function signOnce(joey: Awaited<ReturnType<typeof loadJoey>>, from: string, tx: { TransactionType: string } & Record<string, unknown>) {
+  const result = await joey.signAndSubmitTransaction({
+    account: from,
+    chain: "xrpl:0",
+    autofill: true,

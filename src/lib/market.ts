@@ -66,7 +66,7 @@ export type TapeRow = {
   who: string;
 };
 
-export type Tf = "15m" | "1H" | "4H" | "1D";
+export type Tf = "1m" | "15m" | "1H" | "4H" | "1D";
 
 const ALPHA = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
 
@@ -565,9 +565,10 @@ export function getCandles(symbol: string) {
 
 export function aggregate(symbol: string, tf: Tf) {
   const src = getCandles(symbol);
-  const bucket = tf === "15m" ? 1 : tf === "1H" ? 4 : tf === "4H" ? 16 : 96;
+  const bucket = tf === "1m" || tf === "15m" ? 1 : tf === "1H" ? 4 : tf === "4H" ? 16 : 96;
   const out: Candle[] = [];
-  if (bucket === 1) return src.slice(-96);
+  const keep = tf === "1m" ? 48 : tf === "15m" ? 96 : tf === "1D" ? 15 : tf === "4H" ? 48 : 72;
+  if (bucket === 1) return src.slice(-keep);
   const start = src.length % bucket;
   for (let i = start; i + bucket <= src.length; i += bucket) {
     const slice = src.slice(i, i + bucket);
@@ -582,7 +583,6 @@ export function aggregate(symbol: string, tf: Tf) {
       c: last.c,
     });
   }
-  const keep = tf === "1D" ? 15 : tf === "4H" ? 48 : 72;
   return out.slice(-keep);
 }
 

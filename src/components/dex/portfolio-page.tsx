@@ -6,6 +6,7 @@ import { useDesk } from "@/lib/desk";
 import { formatAmt, formatPx, formatUsd, formatXrp, pctClass, shortAddr } from "@/lib/format";
 import { allTokens, useMarket } from "@/lib/market";
 import { pnlByToken, sumPnl } from "@/lib/pnl";
+import { useWalletAssets } from "@/lib/wallet-assets";
 import { cn } from "@/lib/cn";
 
 export function PortfolioPage() {
@@ -18,6 +19,7 @@ export function PortfolioPage() {
   const cancel = useDesk((s) => s.cancel);
   const setSignIn = useDesk((s) => s.setSignIn);
   const snap = useMarket();
+  const assets = useWalletAssets();
 
   if (!hydrated) return <div className="mx-auto max-w-3xl px-4 py-10 text-sm text-mist">Loading wallet…</div>;
   if (!wallet) {
@@ -51,25 +53,37 @@ export function PortfolioPage() {
     })
     .sort((a, b) => b.value - a.value);
 
-  const equityXrp = wallet.xrp + wallet.reserve + tokenXrp;
-  const equityUsd = equityXrp * snap.xrpUsd;
+  const live = Boolean(linked && assets.at > 0 && assets.address === linked.address);
+  let liveTokenXrp = 0;
+  if (live) {
+    for (const line of assets.lines) {
+      const known = allTokens().find((token) => token.currency?.toUpperCase() === line.currency && token.issuer === line.issuer);
+      const usd = known ? (snap.quotes[known.symbol]?.priceUsd ?? 0) : 0;
+      if (usd > 0 && snap.xrpUsd > 0) liveTokenXrp += line.balance * (usd / snap.xrpUsd);
+    }
+  }
+  const equityXrp = live ? assets.total + liveTokenXrp : linked ? null : wallet.xrp + wallet.reserve + tokenXrp;
+  const equityUsd = equityXrp == null ? null : equityXrp * snap.xrpUsd;
+  const spendable = live ? assets.xrp : linked ? null : wallet.xrp;
+  const reserved = live ? assets.reserve : linked ? null : wallet.reserve;
 
   return (
     <div className="mx-auto max-w-3xl px-3 py-5 sm:px-4">
       <p className="text-xs font-semibold tracking-brand text-azure">PORTFOLIO</p>
       <h1 className="mt-1 text-2xl font-semibold">Wallet value</h1>
       <p className="mt-2 text-3xl font-semibold tracking-tight">
-        <Usd n={equityUsd} />
+        {equityUsd == null ? "…" : <Usd n={equityUsd} />}
       </p>
       <p className="mt-1 text-sm text-mist">
-        <span className="num">{formatXrp(equityXrp, 2)} XRP</span>
+        <span className="num">{equityXrp == null ? "Reading the ledger…" : `${formatXrp(equityXrp, 2)} XRP`}</span>
       </p>
       <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
-        <Tile label="Available" value={`${formatXrp(wallet.xrp, 2)} XRP`} />
-        <Tile label="Reserved" value={`${formatXrp(wallet.reserve, 2)} XRP`} />
-        <Tile label="Address" value={shortAddr(wallet.address)} />
+        <Tile label="Available" value={spendable == null ? "…" : `${formatXrp(spendable, 2)} XRP`} />
+        <Tile label="Reserved" value={reserved == null ? "…" : `${formatXrp(reserved, 2)} XRP`} />
+        <Tile label="Address" value={shortAddr(live ? assets.address : wallet.address)} />
       </div>
 
+      {!linked ? (
       <section className="mt-6 overflow-hidden rounded-2xl border border-line bg-paper">
         <div className="flex items-end justify-between gap-3 border-b border-line px-4 py-3">
           <div>
@@ -117,6 +131,7 @@ export function PortfolioPage() {
           </>
         )}
       </section>
+      ) : null}
 
       <section className="mt-6 overflow-hidden rounded-2xl border border-line bg-paper">
         <div className="border-b border-line px-4 py-3">
@@ -128,9 +143,9 @@ export function PortfolioPage() {
         </div>
       </section>
 
-      {!linked || lines.length > 0 ? (
+      {!linked ? (
       <section className="mt-4 overflow-hidden rounded-2xl border border-line bg-paper">
-        <h2 className="border-b border-line px-4 py-3 text-sm font-semibold">{linked ? "Paper desk" : "Holdings"}</h2>
+        <h2 className="border-b border-line px-4 py-3 text-sm font-semibold">Holdings</h2>
         {lines.length === 0 ? (
           <p className="px-4 py-8 text-sm text-mist">No tokens held. A buy sets the trust line for you.</p>
         ) : (

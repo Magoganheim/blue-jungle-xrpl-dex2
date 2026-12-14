@@ -1,0 +1,1000 @@
+    );
+    return next;
+  }
+
+  private async postSignal(to: string, kind: SignalKind, payload: unknown): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      if (this.closed) return;
+      try {
+        const res = await fetch("/api/rtc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            op: "signal",
+            room: this.opts.room,
+            from: this.opts.selfId,
+            to,
+            kind,
+            payload,
+          }),
+        });
+        if (res.ok) return;
+        throw new Error(`signal POST failed: ${res.status}`);
+      } catch (err) {
+        if (attempt >= SIGNAL_RETRY_DELAYS_MS.length) {
+          // Delivery gave up; the pair converges on the next offer cycle (or
+          // the watchdog rebuilds it). Logged once so failures are visible.
+          console.warn(`[p2p] signal ${kind} to ${to} failed after retries`, err);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, SIGNAL_RETRY_DELAYS_MS[attempt]));
+      }
+    }
+  }
+
+  // ── diagnostics + recovery ─────────────────────────────────────────────────
+
+  private pingAll(): void {
+    const wire = JSON.stringify({ t: "ping" });
+    for (const slot of this.peers.values()) {
+      if (slot.state?.readyState !== "open") continue;
+      const stale =
+        slot.pingSentAt !== undefined && performance.now() - slot.pingSentAt > 2 * PING_INTERVAL_MS;
+      if (slot.pingSentAt === undefined || stale) {
+        // A lost pong must not freeze rttMs forever: expire and re-ping.
+        slot.pingSentAt = performance.now();
+        slot.state.send(wire);
+      }
+    }
+  }
+
+  /**
+   * Stuck-pair recovery, piggybacked on the ping interval. A pair that has
+   * made no progress for STALL_MS gets rebuilt by the dialer with a FRESH
+   * RTCPeerConnection (new DTLS identity — fixes the suspend/resume
+   * fingerprint wedge). After MAX_RECOVERY_ATTEMPTS the pair is terminal:
+   * visible to the app as its last connectionState, ignored by fast-poll.
+   */
+  private watchdog(): void {
+    if (this.closed) return;
+    const now = Date.now();
+    for (const [peerId, slot] of this.peers) {
+      // pc.close() and some suspend/resume wedges never fire
+      // connectionstatechange — read the LIVE state so a silently-dead pc
+      // still trips the stall timer instead of hiding behind a cached
+      // "connected". Only live progress states refresh the stall clock.
+      const live = slot.pc.connectionState;
+      if (live !== slot.info.connectionState) {
+        slot.info.connectionState = live;
+        if (live === "connecting" || live === "connected") slot.lastProgressAt = now;
+        this.emitPeers();
+      }
+      if (slot.terminal || live === "connected") continue;
+      if (now - slot.lastProgressAt <= STALL_MS) continue;
+      if (slot.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
+        slot.terminal = true;
+        this.emitPeers();
+        continue;
+      }
+      slot.recoveryAttempts += 1;
+      slot.lastProgressAt = now; // re-arm the stall window
+      if (this.opts.selfId > peerId) {
+        // We are the dialer: rebuild the pair from scratch.
+        const { name } = slot.info;
+        const attempts = slot.recoveryAttempts;
+        slot.pc.close();
+        this.peers.delete(peerId);
+        const fresh = this.connectTo(peerId, name, true);
+        if (fresh) fresh.recoveryAttempts = attempts;
+        this.schedulePoll(FAST_POLL_MS);
+      }
+      // Receiver side: count the stall window and wait for the dialer's
+      // fresh offer (onSignal absorbs it, recreating our pc if needed).
+    }
+  }
+
+  private async readCandidateType(slot: PeerSlot): Promise<void> {
+    // relay = TURN (none configured by default); srflx/host = direct path.
+    try {
+      const stats = await slot.pc.getStats();
+      let selected: RTCIceCandidatePairStats | undefined;
+      stats.forEach((s) => {
+        if (s.type === "candidate-pair" && (s as RTCIceCandidatePairStats).nominated) {
+          selected = s as RTCIceCandidatePairStats;
+        }
+      });
+      const localId = selected?.localCandidateId;
+      if (localId) {
+        const local = stats.get(localId) as { candidateType?: string } | undefined;
+        slot.info.candidateType = local?.candidateType ?? null;
+        this.emitPeers();
+      }
+    } catch {
+      // getStats is best-effort diagnostics only.
+    }
+  }
+
+  private emitPeers(): void {
+    // Only notify when something observable actually changed — React state
+    // setters otherwise re-render consumers on every poll/ping.
+    const list = this.peerList();
+    const fingerprint = JSON.stringify(
+      list.map((p) => [p.id, p.name, p.connectionState, p.candidateType, p.rttMs]),
+    );
+    if (fingerprint === this.lastPeersFingerprint) return;
+    this.lastPeersFingerprint = fingerprint;
+    this.opts.onPeersChanged?.(list);
+  }
+}
+</code></pre>
+</section>
+<section data-file="src/lib/nfts.ts">
+<h2>src/lib/nfts.ts</h2>
+<pre><code>import { createServerFn } from "@tanstack/react-start";
+
+const ADDR = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+const NFT_ID = /^[A-F0-9]{64}$/;
+const CLIO = ["https://s2-clio.ripple.com", "https://xrplcluster.com"];
+const LEDGER = ["https://xrplcluster.com", "https://s1.ripple.com:51234"];
+
+export type NftOffer = {
+  id: string;
+  owner: string;
+  xrp: number;
+  drops: string;
+  destination: string;
+  expiration: number;
+  sell: boolean;
+};
+
+export type NftItem = {
+  id: string;
+  issuer: string;
+  owner: string;
+  taxon: number;
+  serial: number;
+  name: string;
+  image: string;
+  royaltyPct: number;
+  sell: NftOffer | null;
+  bids: NftOffer[];
+  yours: NftOffer[];
+};
+
+export type NftCollection = {
+  name: string;
+  issuer: string;
+  taxon: number;
+  volumeXrp: number;
+  sales: number;
+  floorXrp: number;
+  supply: number;
+  nftId: string;
+  verified: boolean;
+  image: string;
+};
+
+export const listNftCollections = createServerFn({ method: "POST" })
+  .validator((input: { page?: number; query?: string }) => {
+    const page = Math.floor(Number(input?.page ?? 1));
+    const query = String(input?.query ?? "").trim().slice(0, 60);
+    if (!Number.isFinite(page) || page < 1 || page > 400) throw new Error("Bad page.");
+    return { page, query };
+  })
+  .handler(async ({ data }) => {
+    const key = `${data.query.toLowerCase()}:${data.page}`;
+    const hit = colCache.get(key);
+    if (hit && Date.now() - hit.at < 120_000) return hit.body;
+    const params = new URLSearchParams({ search: data.query, pageNumber: String(data.page - 1) });
+    const response = await fetch(`https://api.xrp.cafe/api/collections?${params}`, {
+      headers: { accept: "application/json", "user-agent": "XRPLJungleDex/1.0", referer: "https://xrp.cafe/collections" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error("The collection list is not available right now.");
+    const json = (await response.json()) as { collections?: unknown; totalAmount?: unknown };
+    const collections = Array.isArray(json.collections) ? json.collections.flatMap((row) => fromCafe(row)) : [];
+    const total = Number(json.totalAmount ?? 0) || collections.length;
+    const pages = total > 0 ? Math.ceil(total / 20) : data.page;
+    const body = { collections, page: data.page, pages, total };
+    colCache.set(key, { at: Date.now(), body });
+    return body;
+  });
+
+export const collectionCovers = createServerFn({ method: "POST" })
+  .validator((input: { ids?: unknown }) => {
+    const ids = Array.isArray(input?.ids) ? input.ids : [];
+    return {
+      ids: [...new Set(ids.map((id) => String(id ?? "").trim().toUpperCase()).filter((id) => /^[A-F0-9]{64}$/.test(id)))].slice(0, 24),
+    };
+  })
+  .handler(async ({ data }) => {
+    const images: Record<string, string> = {};
+    await Promise.all(
+      data.ids.map(async (id) => {
+        images[id] = await coverFor(id);
+      }),
+    );
+    return { images };
+  });
+
+const coverCache = new Map<string, string>();
+
+async function coverFor(id: string) {
+  const hit = coverCache.get(id);
+  if (hit != null) return hit;
+  try {
+    const info = await clio("nft_info", { nft_id: id, ledger_index: "validated" });
+    const meta = await readMeta(decodeHex(String(info?.uri ?? "")));
+    coverCache.set(id, meta.image);
+    return meta.image;
+  } catch {
+    coverCache.set(id, "");
+    return "";
+  }
+}
+
+const colCache = new Map<string, { at: number; body: { collections: NftCollection[]; page: number; pages: number; total: number } }>();
+
+function fromCafe(row: unknown): NftCollection[] {
+  if (!row || typeof row !== "object") return [];
+  const rec = row as Record<string, unknown>;
+  const issuer = String(rec.issuer ?? "");
+  if (!ADDR.test(issuer)) return [];
+  const taxon = Number(rec.token_taxon ?? 0);
+  const floorDrops = Number(rec.FloorPrice ?? 0);
+  const volDrops = Number(rec.collectionVolume24hr ?? 0);
+  const supply = Number(rec.total_collection_size ?? 0);
+  return [
+    {
+      name: String(rec.collection_name ?? `Taxon ${taxon}`).slice(0, 80),
+      issuer,
+      taxon: Number.isFinite(taxon) ? taxon : 0,
+      volumeXrp: Number.isFinite(volDrops) ? volDrops / 1_000_000 : 0,
+      sales: 0,
+      floorXrp: Number.isFinite(floorDrops) ? floorDrops / 1_000_000 : 0,
+      supply: Number.isFinite(supply) ? supply : 0,
+      nftId: "",
+      verified: rec.verified === 1 || rec.verified === true,
+      image: typeof rec.collection_img === "string" ? rec.collection_img : "",
+    },
+  ];
+}
+
+export const loadCollection = createServerFn({ method: "POST" })
+  .validator((input: { issuer?: string; taxon?: string }) => {
+    const issuer = (input?.issuer ?? "").trim();
+    const taxonText = (input?.taxon ?? "").trim();
+    if (!ADDR.test(issuer)) throw new Error("Enter the issuer address.");
+    let taxon: number | null = null;
+    if (taxonText) {
+      if (!/^\d+$/.test(taxonText)) throw new Error("Taxon is a whole number.");
+      taxon = Number(taxonText);
+      if (taxon > 0xffffffff) throw new Error("That taxon is too large.");
+    }
+    return { issuer, taxon };
+  })
+  .handler(async ({ data }) => {
+    const key = `${data.issuer}:${data.taxon ?? "*"}`;
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < 30_000) return { items: hit.items };
+    const params: Record<string, unknown> = { issuer: data.issuer, limit: 12, ledger_index: "validated" };
+    if (data.taxon != null) params.nft_taxon = data.taxon;
+    const listed = await clio("nfts_by_issuer", params);
+    const rows = asArray(listed?.nfts).filter((row) => !row.is_burned);
+    const items = await Promise.all(rows.map((row) => toItem(row)));
+    const live = items.filter((item): item is NftItem => item != null);
+    cache.set(key, { at: Date.now(), items: live });
+    return { items: live };
+  });
+
+export const loadHeld = createServerFn({ method: "POST" })
+  .validator((input: { account?: string }) => {
+    const account = (input?.account ?? "").trim();
+    if (!ADDR.test(account)) throw new Error("Bad account.");
+    return { account };
+  })
+  .handler(async ({ data }) => {
+    const listed = await ledger("account_nfts", { account: data.account, limit: 20, ledger_index: "validated" });
+    const rows = asArray(listed?.account_nfts);
+    const items = await Promise.all(
+      rows.map((row) =>
+        toItem({
+          nft_id: row.NFTokenID,
+          issuer: row.Issuer,
+          owner: data.account,
+          nft_taxon: row.NFTokenTaxon,
+          nft_serial: row.nft_serial,
+          uri: row.URI,
+          transfer_fee: row.TransferFee ?? row.transfer_fee,
+          is_burned: false,
+        }),
+      ),
+    );
+    return { items: items.filter((item): item is NftItem => item != null) };
+  });
+
+export const loadNft = createServerFn({ method: "POST" })
+  .validator((input: { nftId?: string }) => {
+    const nftId = (input?.nftId ?? "").trim().toUpperCase();
+    if (!NFT_ID.test(nftId)) throw new Error("An NFT ID is 64 hex characters.");
+    return { nftId };
+  })
+  .handler(async ({ data }) => {
+    const info = await clio("nft_info", { nft_id: data.nftId, ledger_index: "validated" });
+    if (!info || info.error) return { item: null as NftItem | null };
+    const item = await toItem(info);
+    return { item };
+  });
+
+const cache = new Map<string, { at: number; items: NftItem[] }>();
+
+async function toItem(row: Record<string, unknown>): Promise<NftItem | null> {
+  const id = String(row.nft_id ?? row.NFTokenID ?? "").toUpperCase();
+  if (!NFT_ID.test(id)) return null;
+  const [sells, buys, meta] = await Promise.all([
+    offers("nft_sell_offers", id, true),
+    offers("nft_buy_offers", id, false),
+    readMeta(decodeHex(String(row.uri ?? row.URI ?? ""))),
+  ]);
+  const owner = String(row.owner ?? "");
+  const publicSells = sells.filter((offer) => !offer.destination).sort((a, b) => a.xrp - b.xrp);
+  return {
+    id,
+    issuer: String(row.issuer ?? row.Issuer ?? ""),
+    owner,
+    taxon: Number(row.nft_taxon ?? row.NFTokenTaxon ?? 0),
+    serial: Number(row.nft_serial ?? 0),
+    name: meta.name,
+    image: meta.image,
+    royaltyPct: Number(row.transfer_fee ?? row.TransferFee ?? 0) / 1000,
+    sell: publicSells[0] ?? null,
+    bids: buys.filter((offer) => !offer.destination || offer.destination === owner).sort((a, b) => b.xrp - a.xrp),
+    yours: [...sells, ...buys],
+  };
+}
+
+async function offers(method: "nft_sell_offers" | "nft_buy_offers", nftId: string, sell: boolean) {
+  const result = await ledger(method, { nft_id: nftId, ledger_index: "validated" });
+  return asArray(result?.offers)
+    .map((row) => readOffer(row, sell))
+    .filter((offer): offer is NftOffer => offer != null);
+}
+
+function readOffer(row: Record<string, unknown>, sell: boolean): NftOffer | null {
+  if (typeof row.amount !== "string" || !/^[0-9]+$/.test(row.amount)) return null;
+  const id = String(row.nft_offer_index ?? "").toUpperCase();
+  const owner = String(row.owner ?? "");
+  if (!NFT_ID.test(id) || !ADDR.test(owner)) return null;
+  const drops = BigInt(row.amount);
+  return {
+    id,
+    owner,
+    drops: drops.toString(),
+    xrp: Number(drops) / 1_000_000,
+    destination: typeof row.destination === "string" ? row.destination : "",
+    expiration: typeof row.expiration === "number" ? row.expiration : 0,
+    sell,
+  };
+}
+
+function decodeHex(hex: string) {
+  if (!hex || hex.length % 2 || !/^[A-Fa-f0-9]+$/.test(hex)) return "";
+  let text = "";
+  for (let i = 0; i < hex.length; i += 2) text += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+  return text;
+}
+
+function gateway(uri: string) {
+  const text = uri.trim();
+  if (text.startsWith("ipfs://ipfs/")) return `https://ipfs.io/ipfs/${encodeURI(text.slice(12))}`;
+  if (text.startsWith("ipfs://")) return `https://ipfs.io/ipfs/${encodeURI(text.slice(7))}`;
+  if (text.startsWith("https://")) return text;
+  return "";
+}
+
+async function readMeta(uri: string) {
+  const url = gateway(uri);
+  if (!url) return { name: "", image: "" };
+  if (/\.(png|jpe?g|gif|webp|svg)(\?|$)/i.test(url.split("#")[0])) return { name: "", image: url };
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(2500), headers: { accept: "application/json" } });
+    if (!response.ok) return { name: "", image: "" };
+    const type = response.headers.get("content-type") ?? "";
+    if (type.startsWith("image/")) return { name: "", image: url };
+    const json = (await response.json()) as { name?: unknown; image?: unknown };
+    const name = typeof json.name === "string" ? json.name.slice(0, 80) : "";
+    const image = typeof json.image === "string" ? gateway(json.image) : "";
+    return { name, image };
+  } catch {
+    return { name: "", image: "" };
+  }
+}
+
+function asArray(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((row): row is Record<string, unknown> => !!row && typeof row === "object");
+}
+
+async function clio(method: string, params: Record<string, unknown>) {
+  return rpc(CLIO, method, params);
+}
+
+async function ledger(method: string, params: Record<string, unknown>) {
+  return rpc(LEDGER, method, params);
+}
+
+async function rpc(hosts: string[], method: string, params: Record<string, unknown>) {
+  for (const host of hosts) {
+    try {
+      const response = await fetch(host, {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": "XRPLJungleDex/1.0" },
+        body: JSON.stringify({ method, params: [params] }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!response.ok) continue;
+      const json = (await response.json()) as { result?: Record<string, unknown> };
+      return json.result ?? null;
+    } catch {
+      /* next host */
+    }
+  }
+  return null;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/pnl.ts">
+<h2>src/lib/pnl.ts</h2>
+<pre><code>import type { Fill } from "@/lib/desk";
+import { deskFeeXrp } from "@/lib/fees";
+
+export type TokenPnl = {
+  symbol: string;
+  amount: number;
+  costXrp: number;
+  valueXrp: number;
+  realizedXrp: number;
+  unrealizedXrp: number;
+  totalXrp: number;
+  boughtXrp: number;
+  pct: number;
+};
+
+export function pnlByToken(fills: Fill[], marks: Record<string, number>): TokenPnl[] {
+  const book = new Map<string, { amount: number; cost: number; realized: number; bought: number }>();
+  const ordered = [...fills].sort((a, b) => a.ts - b.ts);
+  for (const fill of ordered) {
+    const fee = deskFeeXrp(fill.xrpAmount, fill.side);
+    const row = book.get(fill.symbol) ?? { amount: 0, cost: 0, realized: 0, bought: 0 };
+    if (fill.side === "buy") {
+      row.amount += fill.tokenAmount;
+      row.cost += fill.xrpAmount + fee;
+      row.bought += fill.xrpAmount + fee;
+    } else if (row.amount > 1e-12) {
+      const qty = Math.min(fill.tokenAmount, row.amount);
+      const avg = row.cost / row.amount;
+      const costOut = avg * qty;
+      const proceeds = fill.tokenAmount > 0 ? (fill.xrpAmount - fee) * (qty / fill.tokenAmount) : 0;
+      row.realized += proceeds - costOut;
+      row.amount -= qty;
+      row.cost = Math.max(0, row.cost - costOut);
+      if (row.amount < 1e-8) {
+        row.amount = 0;
+        row.cost = 0;
+      }
+    }
+    book.set(fill.symbol, row);
+  }
+
+  const rows: TokenPnl[] = [];
+  for (const [symbol, row] of book) {
+    const valueXrp = row.amount * (marks[symbol] ?? 0);
+    const unrealizedXrp = row.amount > 1e-8 ? valueXrp - row.cost : 0;
+    const totalXrp = row.realized + unrealizedXrp;
+    if (row.bought <= 0 && Math.abs(totalXrp) < 1e-9) continue;
+    rows.push({
+      symbol,
+      amount: row.amount,
+      costXrp: row.cost,
+      valueXrp,
+      realizedXrp: row.realized,
+      unrealizedXrp,
+      totalXrp,
+      boughtXrp: row.bought,
+      pct: row.bought > 0 ? (totalXrp / row.bought) * 100 : 0,
+    });
+  }
+  return rows.sort((a, b) => Math.abs(b.totalXrp) - Math.abs(a.totalXrp));
+}
+
+export function sumPnl(rows: TokenPnl[]) {
+  const realizedXrp = rows.reduce((s, r) => s + r.realizedXrp, 0);
+  const unrealizedXrp = rows.reduce((s, r) => s + r.unrealizedXrp, 0);
+  const totalXrp = realizedXrp + unrealizedXrp;
+  const boughtXrp = rows.reduce((s, r) => s + r.boughtXrp, 0);
+  return {
+    realizedXrp,
+    unrealizedXrp,
+    totalXrp,
+    boughtXrp,
+    pct: boughtXrp > 0 ? (totalXrp / boughtXrp) * 100 : 0,
+  };
+}
+</code></pre>
+</section>
+<section data-file="src/lib/pools.ts">
+<h2>src/lib/pools.ts</h2>
+<pre><code>import { createServerFn } from "@tanstack/react-start";
+import { currencyLabel } from "@/lib/ledger";
+
+export type LpPool = {
+  account: string;
+  c1: string;
+  i1: string;
+  n1: string;
+  c2: string;
+  i2: string;
+  n2: string;
+  amt1: number;
+  amt2: number;
+  feeUnits: number;
+  lpCurrency: string;
+  holders: number;
+};
+
+export type PoolPathStep = { currency?: string; issuer?: string; account?: string };
+
+/** Constant-product output. Fee is XRPL trading-fee units (1000 = 1%). */
+export function ammSwapOut(reserveIn: number, reserveOut: number, amountIn: number, feeUnits: number) {
+  if (!(reserveIn > 0) || !(reserveOut > 0) || !(amountIn > 0)) return { out: 0, feePaid: 0, impact: 0, rate: 0 };
+  const feeRate = Math.min(0.01, Math.max(0, feeUnits / 100_000));
+  const inNet = amountIn * (1 - feeRate);
+  const out = reserveOut - (reserveIn * reserveOut) / (reserveIn + inNet);
+  const safeOut = out > 0 && Number.isFinite(out) ? out : 0;
+  const gross = reserveOut - (reserveIn * reserveOut) / (reserveIn + amountIn);
+  const spot = reserveOut / reserveIn;
+  const exec = amountIn > 0 && gross > 0 ? gross / amountIn : 0;
+  const impact = spot > 0 ? Math.max(0, (spot - exec) / spot) : 0;
+  return {
+    out: safeOut,
+    feePaid: amountIn * feeRate,
+    impact: Number.isFinite(impact) ? impact : 0,
+    rate: safeOut > 0 ? amountIn / safeOut : reserveOut > 0 ? reserveIn / reserveOut : 0,
+  };
+}
+
+export const quotePoolPath = createServerFn({ method: "POST" })
+  .validator((input: { account?: string; amm?: string; payCurrency?: string; payIssuer?: string; receive?: string; receiveCurrency?: string; receiveIssuer?: string }) => {
+    const account = (input?.account ?? "").trim();
+    const amm = (input?.amm ?? "").trim();
+    const payCurrency = (input?.payCurrency ?? "").trim().toUpperCase();
+    const payIssuer = (input?.payIssuer ?? "").trim();
+    const receiveCurrency = (input?.receiveCurrency ?? "").trim().toUpperCase();
+    const receiveIssuer = (input?.receiveIssuer ?? "").trim();
+    const receive = (input?.receive ?? "").trim();
+    if (!ADDR.test(account) || !ADDR.test(amm)) throw new Error("Bad account.");
+    if (!assetCode(payCurrency) || !assetCode(receiveCurrency)) throw new Error("Bad currency.");
+    if (payCurrency !== "XRP" && !ADDR.test(payIssuer)) throw new Error("Bad issuer.");
+    if (receiveCurrency !== "XRP" && !ADDR.test(receiveIssuer)) throw new Error("Bad issuer.");
+    if (!/^\d+(\.\d+)?$/.test(receive) || !(Number(receive) > 0)) throw new Error("Bad amount.");
+    return { account, amm, payCurrency, payIssuer, receive, receiveCurrency, receiveIssuer };
+  })
+  .handler(async ({ data }): Promise<{ paths: PoolPathStep[][]; bookOnly: boolean }> => {
+    const destination_amount =
+      data.receiveCurrency === "XRP"
+        ? String(Math.max(1, Math.round(Number(data.receive) * 1_000_000)))
+        : { currency: data.receiveCurrency, issuer: data.receiveIssuer, value: data.receive };
+    const source_currencies = data.payCurrency === "XRP" ? [{ currency: "XRP" }] : [{ currency: data.payCurrency, issuer: data.payIssuer }];
+    const json = await rpc({
+      method: "ripple_path_find",
+      params: [
+        {
+          source_account: data.account,
+          destination_account: data.account,
+          destination_amount,
+          source_currencies,
+          ledger_index: "validated",
+        },
+      ],
+    });
+    const alt = asArray((json?.result as { alternatives?: unknown } | undefined)?.alternatives)[0];
+    const paths = asArray(alt && typeof alt === "object" ? (alt as { paths_computed?: unknown }).paths_computed : []).map((path) =>
+      asArray(path).map((step) => {
+        const row = step && typeof step === "object" ? (step as Record<string, unknown>) : {};
+        const next: PoolPathStep = {};
+        if (typeof row.currency === "string") next.currency = row.currency;
+        if (typeof row.issuer === "string") next.issuer = row.issuer;
+        if (typeof row.account === "string") next.account = row.account;
+        return next;
+      }),
+    );
+    const usable = paths.filter((path) => path.length > 0);
+    const usesAmm = usable.some((path) => path.some((step) => step.account === data.amm));
+    return { paths: usable, bookOnly: usable.length > 0 && !usesAmm };
+  });
+
+function assetCode(code: string) {
+  return code === "XRP" || /^[A-Z0-9]{3}$/.test(code) || /^[A-F0-9]{40}$/.test(code);
+}
+
+function asArray(value: unknown) {
+  return Array.isArray(value) ? value : [];
+}
+const ADDR = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+
+export const findTokenPool = createServerFn({ method: "POST" })
+  .validator((input: { left?: string; right?: string; leftHits?: unknown; rightHits?: unknown }) => {
+    const left = (input?.left ?? "").trim();
+    const right = (input?.right ?? "").trim();
+    if (left.length < 2 || left.length > 80 || right.length < 2 || right.length > 80) throw new Error("Enter two tickers or two CAs.");
+    return { left, right, leftHits: cleanHits(input?.leftHits), rightHits: cleanHits(input?.rightHits) };
+  })
+  .handler(async ({ data }): Promise<{ ok: true; pool: LpPool } | { ok: false; reason: string }> => {
+    const [left, right] = await Promise.all([candidates(data.left, data.leftHits), candidates(data.right, data.rightHits)]);
+    if (left.length === 0 || right.length === 0) {
+      return { ok: false, reason: "No token matched. Use a board ticker, or the issuer address." };
+    }
+    let tries = 0;
+    for (const a of left) {
+      for (const b of right) {
+        if (a.currency === b.currency && a.issuer === b.issuer) continue;
+        if (tries >= 8) return { ok: false, reason: "Too many tokens on those accounts. Use the ticker as well." };
+        tries += 1;
+        const info = await rpc({
+          method: "amm_info",
+          params: [{ asset: ammAsset(a), asset2: ammAsset(b), ledger_index: "validated" }],
+        });
+        const pool = poolFromAmm(info);
+        if (pool) return { ok: true, pool };
+      }
+    }
+    return { ok: false, reason: "Those two tokens do not have a pool." };
+  });
+
+async function candidates(query: string, hinted: { currency: string; issuer: string }[]) {
+  if (hinted.length) return hinted.slice(0, 4);
+  if (query.trim().toUpperCase() === "XRP") return [{ currency: "XRP", issuer: "" }];
+  if (!ADDR.test(query)) return [];
+  const info = await rpc({ method: "gateway_balances", params: [{ account: query, ledger_index: "validated" }] });
+  const raw = (info?.result as { obligations?: unknown } | undefined)?.obligations;
+  const rows: { currency: string; issuer: string; size: number }[] = [];
+  if (raw && typeof raw === "object") {
+    for (const [currency, amount] of Object.entries(raw as Record<string, unknown>)) {
+      const code = currency.toUpperCase();
+      if (!/^[A-Z0-9]{3}$/.test(code) && !/^[A-F0-9]{40}$/.test(code)) continue;
+      const size = Number(Array.isArray(amount) ? amount[0] : amount);
+      rows.push({ currency: code, issuer: query, size: Number.isFinite(size) ? size : 0 });
+    }
+  }
+  return rows
+    .sort((a, b) => b.size - a.size)
+    .slice(0, 4)
+    .map(({ currency, issuer }) => ({ currency, issuer }));
+}
+
+function cleanHits(value: unknown) {
+  if (!Array.isArray(value)) return [] as { currency: string; issuer: string }[];
+  const out: { currency: string; issuer: string }[] = [];
+  for (const row of value.slice(0, 4)) {
+    if (!row || typeof row !== "object") continue;
+    const currency = String((row as { currency?: string }).currency ?? "").toUpperCase();
+    const issuer = String((row as { issuer?: string }).issuer ?? "");
+    if (!ADDR.test(issuer)) continue;
+    if (!/^[A-Z0-9]{3}$/.test(currency) && !/^[A-F0-9]{40}$/.test(currency)) continue;
+    out.push({ currency, issuer });
+  }
+  return out;
+}
+
+function poolFromAmm(json: Record<string, unknown> | null): LpPool | null {
+  const result = (json?.result ?? json) as { amm?: Record<string, unknown> } | undefined;
+  const amm = result?.amm;
+  if (!amm || typeof amm.account !== "string") return null;
+  const left = sideAmount(amm.amount);
+  const right = sideAmount(amm.amount2);
+  const lp = iou(amm.lp_token);
+  if (!left || !right || (left.currency === "XRP" && right.currency === "XRP")) return null;
+  return {
+    account: amm.account,
+    c1: left.currency,
+    i1: left.issuer,
+    n1: currencyLabel(left.currency),
+    c2: right.currency,
+    i2: right.issuer,
+    n2: currencyLabel(right.currency),
+    amt1: left.value,
+    amt2: right.value,
+    feeUnits: Number(amm.trading_fee ?? 0),
+    lpCurrency: lp?.currency ?? "",
+    holders: 0,
+  };
+}
+
+function ammAsset(row: { currency: string; issuer: string }) {
+  return row.currency === "XRP" ? { currency: "XRP" } : { currency: row.currency, issuer: row.issuer };
+}
+
+function sideAmount(value: unknown) {
+  if (typeof value === "string" && /^[0-9]+$/.test(value)) {
+    const drops = Number(value);
+    if (!Number.isFinite(drops) || drops <= 0) return null;
+    return { currency: "XRP", issuer: "", value: drops / 1_000_000 };
+  }
+  return iou(value);
+}
+
+function iou(value: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const row = value as { currency?: string; issuer?: string; value?: string };
+  const currency = (row.currency ?? "").toUpperCase();
+  const issuer = row.issuer ?? "";
+  if (!currency || !ADDR.test(issuer)) return null;
+  const amount = Number(row.value ?? 0);
+  return { currency, issuer, value: Number.isFinite(amount) ? amount : 0 };
+}
+
+const HOSTS = ["https://xrplcluster.com", "https://s1.ripple.com:51234"];
+
+async function rpc(payload: unknown): Promise<Record<string, unknown> | null> {
+  for (const host of HOSTS) {
+    try {
+      const response = await fetch(host, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) continue;
+      return (await response.json()) as Record<string, unknown>;
+    } catch {
+      /* next host */
+    }
+  }
+  return null;
+}
+const EMPTY: LpPool[] = [];
+let cache: { at: number; pools: LpPool[] } | null = null;
+
+export const tokenPools = createServerFn({ method: "GET" }).handler(async (): Promise<{ pools: LpPool[] }> => {
+  if (cache && Date.now() - cache.at < 45_000) return { pools: cache.pools };
+  try {
+    const pools = await pullTokenPools();
+    if (pools.length === 0 && cache) return { pools: cache.pools };
+    cache = { at: Date.now(), pools };
+    return { pools };
+  } catch {
+    return { pools: cache?.pools ?? EMPTY };
+  }
+});
+
+async function pullTokenPools() {
+  const found: LpPool[] = [];
+  const seen = new Set<string>();
+  for (let offset = 0; offset < 500 && found.length < 30; offset += 100) {
+    const page = await fetchPage(offset);
+    if (!page) break;
+    for (const pool of page) {
+      const row = asTokenPool(pool);
+      if (!row || seen.has(row.account)) continue;
+      seen.add(row.account);
+      found.push(row);
+    }
+    if (page.length < 100) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return found;
+}
+
+async function fetchPage(offset: number) {
+  const response = await fetch(`https://api.xrpl.to/v1/amm?sort=liquidity&limit=100&offset=${offset}`, {
+    headers: { Accept: "application/json", "User-Agent": "XRPLJungleDex/1.0 (+https://xrpl.to)" },
+  });
+  if (response.status === 429) return null;
+  if (!response.ok) return null;
+  const body = (await response.json()) as { pools?: unknown[] };
+  return Array.isArray(body.pools) ? body.pools : [];
+}
+
+function asTokenPool(raw: unknown): LpPool | null {
+  if (!raw || typeof raw !== "object") return null;
+  const row = raw as Record<string, unknown>;
+  const left = issued(row.asset) ?? issued(row.asset1);
+  const right = issued(row.asset2);
+  if (!left || !right) return null;
+  if (left.currency === "XRP" || right.currency === "XRP") return null;
+  const account = typeof row.ammAccount === "string" ? row.ammAccount : "";
+  if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(account)) return null;
+  const liq = row.currentLiquidity as { asset1Amount?: number; asset2Amount?: number } | undefined;
+  const lp = typeof row.lpTokenCurrency === "string" ? row.lpTokenCurrency : "";
+  return {
+    account,
+    c1: left.currency,
+    i1: left.issuer,
+    n1: currencyLabel(left.currency),
+    c2: right.currency,
+    i2: right.issuer,
+    n2: currencyLabel(right.currency),
+    amt1: Number(liq?.asset1Amount ?? 0),
+    amt2: Number(liq?.asset2Amount ?? 0),
+    feeUnits: Number(row.tradingFee ?? 0),
+    lpCurrency: lp,
+    holders: Number(row.lpHolderCount ?? 0),
+  };
+}
+
+function issued(value: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const row = value as { currency?: string; issuer?: string };
+  const currency = (row.currency ?? "").toUpperCase();
+  const issuer = row.issuer ?? "";
+  if (!currency || currency === "XRP" || issuer === "XRPL") return null;
+  if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer)) return null;
+  if (!/^[A-Z0-9]{3}$/.test(currency) && !/^[A-F0-9]{40}$/.test(currency)) return null;
+  return { currency, issuer };
+}
+</code></pre>
+</section>
+<section data-file="src/lib/preview-embedder-origin.ts">
+<h2>src/lib/preview-embedder-origin.ts</h2>
+<pre><code>export function isGrokEmbedderOrigin(origin: string): boolean {
+  try {
+    const url = new URL(origin);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+    const host = url.hostname.toLowerCase();
+    if (host === "grok.com" || host.endsWith(".grok.com")) return true;
+    if (host === "localhost" || host === "127.0.0.1" || host === "[::1]") return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isSandboxPreviewGuestHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "grok-sandbox.com" || host.endsWith(".grok-sandbox.com");
+}
+
+function isRemintPreviewPair(guestHost: string, parentHost: string): boolean {
+  const guest = guestHost.toLowerCase();
+  const parent = parentHost.toLowerCase();
+  const sep = ".preview.";
+  const i = guest.indexOf(sep);
+  if (i <= 0) return false;
+  const label = guest.slice(0, i);
+  const rest = guest.slice(i + sep.length);
+  if (label.includes(".") || !rest.includes(".")) return false;
+  return parent === rest || parent === `grok.${rest}`;
+}
+
+export function resolveParentEmbedderOrigin(
+  parentIsSelf: boolean,
+  referrer: string,
+  ancestorOrigin?: string | null,
+  guestHostname: string = "",
+): string | null {
+  if (parentIsSelf) return null;
+  for (const candidate of [referrer, ancestorOrigin ?? ""].filter(Boolean)) {
+    try {
+      const url = new URL(
+        candidate.includes("://") ? candidate : `https://${candidate}`,
+      );
+      if (url.protocol !== "https:" && url.protocol !== "http:") continue;
+      if (isGrokEmbedderOrigin(url.origin)) return url.origin;
+      if (
+        isSandboxPreviewGuestHost(guestHostname) ||
+        isRemintPreviewPair(guestHostname, url.hostname)
+      ) {
+        return url.origin;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/preview-host-bridge.ts">
+<h2>src/lib/preview-host-bridge.ts</h2>
+<pre><code>/**
+ * Guest side of the grok-web ↔ sandbox preview postMessage bridge.
+ *
+ * Activates only when this page is framed by an allowlisted Grok embedder.
+ * Top-level runs (download/export, local `npm run dev`, deployed sites) noop.
+ */
+
+import { z } from "zod";
+import { CONNECTOR_TOKEN_READY_EVENT } from "./app-data/types";
+import { resolveParentEmbedderOrigin } from "./preview-embedder-origin";
+
+export {
+  isGrokEmbedderOrigin,
+  isSandboxPreviewGuestHost,
+  resolveParentEmbedderOrigin,
+} from "./preview-embedder-origin";
+
+export const PREVIEW_BRIDGE_CHANNEL = "grok-preview-bridge" as const;
+export const PREVIEW_BRIDGE_VERSION = 1 as const;
+
+const EnvelopeSchema = z.object({
+  channel: z.literal(PREVIEW_BRIDGE_CHANNEL),
+  version: z.number().int().positive(),
+  type: z.string().min(1),
+});
+
+const HelloSchema = EnvelopeSchema.extend({
+  type: z.literal("hello"),
+});
+
+const NavigateSchema = EnvelopeSchema.extend({
+  type: z.literal("navigate"),
+  path: z.string().min(1),
+});
+
+const HistorySchema = EnvelopeSchema.extend({
+  type: z.literal("history"),
+  delta: z.union([z.literal(-1), z.literal(1)]),
+});
+
+const ConnectorTokenReadySchema = EnvelopeSchema.extend({
+  type: z.literal("connector-token-ready"),
+});
+
+export type PreviewHostBridgeOptions = {
+  /** Prefer the app router when available; falls back to history.pushState. */
+  navigate?: (path: string) => void;
+  /** Best-effort registered paths for host autosuggest (may be empty). */
+  getRoutePaths?: () => string[];
+};
+
+export function isSafeBridgePath(path: string): boolean {
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\")) {
+    return false;
+  }
+  try {
+    const resolved = new URL(path, "https://preview.invalid");
+    return resolved.origin === "https://preview.invalid";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Origin of the Grok embedder framing this page, or null when the page runs
+ * top-level (download/export, local `npm run dev`, deployed sites) or under a
+ * non-Grok parent. Client-only; null during SSR.
+ */
+export function resolveCurrentEmbedderOrigin(): string | null {
+  if (typeof window === "undefined") return null;
+  const ancestorOrigin =
+    typeof location.ancestorOrigins !== 'undefined' && location.ancestorOrigins.length > 0
+      ? location.ancestorOrigins[0]
+      : null;
+  return resolveParentEmbedderOrigin(
+    window.parent === window,
+    document.referrer,
+    ancestorOrigin,
+    window.location.hostname,
+  );
+}
+
+/**
+ * Install host↔guest messaging. Returns a dispose function.
+ * Noops (returns a no-op dispose) when not embedded under a Grok parent.
+ */
+export function installPreviewHostBridge(
+  options: PreviewHostBridgeOptions = {},
+): () => void {
+  const parentOrigin = resolveCurrentEmbedderOrigin();
+  if (parentOrigin === null) return () => {};
+
+  const ROOT_STATE_KEY = "__grokPreviewBridgeRoot";
+  const originalPushState = window.history.pushState.bind(window.history);
+  const originalReplaceState = window.history.replaceState.bind(window.history);
+
+  const isAtHistoryRoot = () => {
+    const state = window.history.state;
+    return Boolean(
+      state && typeof state === "object" && state[ROOT_STATE_KEY] === true,
+    );
+  };
+

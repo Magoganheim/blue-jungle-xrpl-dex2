@@ -371,6 +371,34 @@ export function launchPairs(tx: unknown): Tradable[] {
   return out;
 }
 
+export const recentPoolCreates = createServerFn({ method: "GET" }).handler(async () => {
+  const found: { currency: string; issuer: string; code: string; ledger: number }[] = [];
+  const seen = new Set<string>();
+  let start = 0;
+  for (let page = 0; page < 30; page++) {
+    const body = asResult(await rpcAny({ method: "tx_history", params: [{ start }] }));
+    if (body.error) break;
+    const txs = asArray(body.txs);
+    if (!txs.length) break;
+    for (const tx of txs) {
+      if (!tx || typeof tx !== "object") continue;
+      const row = tx as Record<string, unknown>;
+      const ledger = Number(row.ledger_index || row.inLedger || 0);
+      for (const pair of launchPairs(row)) {
+        const key = `${pair.currency}:${pair.issuer}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        found.push({ currency: pair.currency, issuer: pair.issuer, code: pair.code, ledger });
+      }
+    }
+    start += txs.length;
+    if (txs.length < 20) break;
+  }
+  const ledgerBody = asResult(await rpcAny({ method: "ledger", params: [{ ledger_index: "validated" }] }));
+  const ledger = ledgerBody.ledger as { ledger_index?: string | number; close_time?: number } | undefined;
+  return { found, index: Number(ledger?.ledger_index || 0), close: Number(ledger?.close_time || 0) };
+});
+
 const gateCache = new Map<string, { at: number; obligations: Record<string, string> }>();
 
 function cleanPairs(input: { pairs?: { currency?: string; issuer?: string }[] } | undefined, limit: number) {

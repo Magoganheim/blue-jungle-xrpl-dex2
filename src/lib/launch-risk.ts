@@ -34,7 +34,7 @@ function ensure() {
       const id = pairKey(token);
       if (seen.has(id)) continue;
       seen.add(id);
-      if (!(token.ageHours >= 0) || token.ageHours > 6) continue;
+      if (!(token.ageHours >= 0) || token.ageHours >= 24) continue;
       toast(`${token.symbol} just launched`, {
         description: "It's on Launch watch. Open it if you want to buy. Nothing is bought for you.",
       });

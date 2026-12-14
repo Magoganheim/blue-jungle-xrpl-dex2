@@ -1,0 +1,1000 @@
+type PopupMessage = {
+  source: "grok-auth-popup";
+  token: string | null;
+  error?: string;
+};
+
+/**
+ * Handle `GET /auth/popup`. Invoked by the Vite `authPopupPlugin` (dev / live
+ * preview). Do not re-export this from a React route file.
+ */
+export async function handleAuthPopupRequest(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const done = url.searchParams.get("done") === "1";
+
+  if (done) {
+    const errored = url.searchParams.has("error");
+    const token = errored ? null : readCookie(request, SESSION_TOKEN_COOKIE);
+    const message: PopupMessage = {
+      source: "grok-auth-popup",
+      token,
+      ...(errored ? { error: url.searchParams.get("error") ?? "sign_in_failed" } : {}),
+    };
+    return new Response(completionHtml(message), {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        // Never cache a page that embeds a session token.
+        "cache-control": "no-store",
+      },
+    });
+  }
+
+  const providerId = url.searchParams.get("providerId")?.trim();
+  if (!providerId) {
+    return new Response("Missing providerId", {
+      status: 400,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  // Stay first-party for the callback so the session cookie lands in THIS popup.
+  const back = `${url.origin}/auth/popup?done=1`;
+  try {
+    const apiRes = await auth.api.signInWithOAuth2({
+      body: {
+        providerId,
+        callbackURL: back,
+        errorCallbackURL: `${back}&error=1`,
+      },
+      // Forward the preview host so Better Auth derives the correct baseURL /
+      // redirect_uri for the dynamic `*.grok-sandbox.com` origin.
+      headers: request.headers,
+      asResponse: true,
+    });
+
+    if (!apiRes.ok) {
+      const detail = await apiRes.text().catch(() => "");
+      return completionResponse({
+        source: "grok-auth-popup",
+        token: null,
+        error: detail || `oauth_init_failed_${apiRes.status}`,
+      });
+    }
+
+    const body = (await apiRes.json().catch(() => null)) as {
+      url?: string;
+    } | null;
+    const location = body?.url;
+    if (!location) {
+      return completionResponse({
+        source: "grok-auth-popup",
+        token: null,
+        error: "oauth_init_missing_url",
+      });
+    }
+
+    // 302 to the broker (which headlessly forwards to Google/X). Forward any
+    // Set-Cookie (OAuth state / PKCE) so the callback can complete in this popup.
+    const headers = new Headers({ location, "cache-control": "no-store" });
+    for (const cookie of apiRes.headers.getSetCookie()) {
+      headers.append("set-cookie", cookie);
+    }
+    return new Response(null, { status: 302, headers });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "oauth_init_threw";
+    return completionResponse({
+      source: "grok-auth-popup",
+      token: null,
+      error: message,
+    });
+  }
+}
+
+function completionResponse(message: PopupMessage): Response {
+  return new Response(completionHtml(message), {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+/** Minimal HTML: postMessage the token to the opener and close. No React. */
+function completionHtml(message: PopupMessage): string {
+  // JSON is safe inside a <script type="application/json"> block; the inline
+  // script only reads it. Avoids escaping pitfalls of embedding in JS source.
+  const payload = JSON.stringify(message).replace(/</g, "\\u003c");
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Signing in…</title>
+<style>
+  html,body{margin:0;min-height:100%;background:#0b0b0c;color:#a1a1aa;
+    font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  main{min-height:100vh;display:grid;place-items:center;padding:1.5rem;text-align:center}
+</style>
+</head>
+<body>
+<main><p>Signing you in…</p></main>
+<script type="application/json" id="grok-auth-popup-msg">${payload}</script>
+<script>
+(function () {
+  var el = document.getElementById("grok-auth-popup-msg");
+  var msg = { source: "grok-auth-popup", token: null };
+  try { if (el && el.textContent) msg = JSON.parse(el.textContent); } catch (e) {}
+  try {
+    if (window.opener) window.opener.postMessage(msg, window.location.origin);
+  } catch (e) {}
+  try { window.close(); } catch (e) {}
+})();
+</script>
+</body>
+</html>`;
+}
+
+/** Read a single cookie value from the request (handles `=` inside values). */
+function readCookie(request: Request, name: string): string | null {
+  const header = request.headers.get("cookie");
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    if (trimmed.slice(0, eq) !== name) continue;
+    const raw = trimmed.slice(eq + 1);
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+  return null;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/auth/preview.ts">
+<h2>src/lib/auth/preview.ts</h2>
+<pre><code>/**
+ * Shared LIVE-PREVIEW OAuth client (server-only — NEVER import from the client).
+ *
+ * The sandbox serves each live preview on a dynamic `https://*.grok-sandbox.com`
+ * URL, which can't be pre-registered per app. The broker instead exposes ONE
+ * shared "preview" client that accepts any
+ * `https://*.grok-sandbox.com/api/auth/oauth2/callback/*`
+ * (broker: `app-builder-deployer/auth/src/preview-oauth.ts`). Baking it here lets
+ * the live preview do REAL sign-in — no demo/mock users — with no platform
+ * injection. When deployed the deployer injects a per-app
+ * `GROK_AUTH_*` that overrides these (see `server.ts`).
+ *
+ * These MUST equal the broker's `GROK_PREVIEW_CLIENT_ID` /
+ * `GROK_PREVIEW_CLIENT_SECRET` (set in the broker's Vercel env; the broker stores
+ * only the secret's `base64url(SHA-256)` hash). This is a dedicated, low-privilege
+ * client (preview-only, `*.grok-sandbox.com`) — rotate it by regenerating the
+ * broker env var and this constant together.
+ */
+export const PREVIEW_CLIENT_ID = "grok_preview";
+export const PREVIEW_CLIENT_SECRET =
+  "8bcdb7fc5a33874ad933ca568918d5790388a0795e44c4d1dea691f801b17ec5";
+
+/** The shared auth broker issuer (OIDC discovery lives under it). */
+export const GROK_ISSUER_DEFAULT = "https://auth.grok.me";
+
+/**
+ * Host patterns whose callbacks the preview client accepts. Better Auth derives
+ * the live preview's real origin from the request host and validates it against
+ * this list (wildcard-matched), so the OAuth `redirect_uri` becomes the concrete
+ * `https://<preview-host>/api/auth/oauth2/callback/...` the broker allows.
+ */
+export const PREVIEW_ALLOWED_HOSTS = ["*.grok-sandbox.com"] as const;
+</code></pre>
+</section>
+<section data-file="src/lib/auth/provider.tsx">
+<h2>src/lib/auth/provider.tsx</h2>
+<pre><code>import type { ReactNode } from "react";
+
+/**
+ * App-wide client provider mounted once near the root (in `src/routes/__root.tsx`):
+ *
+ *   <AuthProvider><Outlet /></AuthProvider>
+ *
+ * Better Auth's React client (`@/lib/auth/client`) needs NO context provider —
+ * its `useSession()` works standalone — so this is a passthrough today. It's
+ * kept as the single, stable mount point for any future client-side providers
+ * (e.g. a toast or theme provider) without churning the root shell.
+ */
+export function AuthProvider({ children }: { children: ReactNode }) {
+  return <>{children}</>;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/auth/providers.ts">
+<h2>src/lib/auth/providers.ts</h2>
+<pre><code>/**
+ * The upstream identity providers this app offers for sign-in (via the broker).
+ *
+ * Source of truth for BOTH the server (`server.ts`, one `genericOAuth` provider
+ * per entry) and the client (`client.ts` / sign-in buttons). Kept in its own
+ * dependency-free module so the client can import it without pulling the
+ * server-only Better Auth instance (and `pg`) into the browser bundle.
+ *
+ * Each app federates to the shared **auth broker** (`GROK_AUTH_ISSUER`), which
+ * holds the real Google/X secrets. The app never sees them — it only knows its
+ * own per-app client id/secret and which upstream to ask the broker for (`idp`).
+ *
+ * To add an upstream (e.g. GitHub) once the broker supports it: add one entry
+ * here (`{ providerId: "grok-github", idp: "github", label: "GitHub" }`). The
+ * `providerId` is this app's local id and the OAuth callback path segment
+ * (`/api/auth/oauth2/callback/<providerId>`); `idp` is the hint the broker reads
+ * to pick the upstream (Better Auth's id for X is still `twitter`).
+ */
+export type GrokProvider = {
+  /** This app's local provider id; also the callback path segment. */
+  providerId: string;
+  /** Upstream hint the broker forwards to (Better Auth social id). */
+  idp: string;
+  /** Human label for the sign-in button. */
+  label: string;
+};
+
+export const GROK_PROVIDERS: readonly GrokProvider[] = [
+  { providerId: "grok-google", idp: "google", label: "Google" },
+  { providerId: "grok-x", idp: "twitter", label: "X" },
+];
+</code></pre>
+</section>
+<section data-file="src/lib/auth/server.ts">
+<h2>src/lib/auth/server.ts</h2>
+<pre><code>/**
+ * Self-hosted Better Auth for THIS app (server-only).
+ *
+ * Pre-wired for live preview + deploy — do not rewrite this file. To enable
+ * local email/password, flip the flag in `./email-password` only (see auth skill).
+ *
+ * The app runs its own Better Auth at `/api/auth/*`, so the session cookie stays
+ * on this app's own origin. Sign-in federates to the shared **Grok auth broker**
+ * (`GROK_AUTH_ISSUER`) via the `genericOAuth` plugin — the broker brokers the
+ * upstream sign-in methods (Google, X, …) and holds their shared secrets; this
+ * app only holds its own client id/secret and names the upstream it wants via
+ * each provider's `idp` hint.
+ *
+ * Tri-mode:
+ *   - Deployed: the deployer injects a per-app `GROK_AUTH_*` + `BETTER_AUTH_URL`
+ *     + `DATABASE_URL`, so real federated auth is persisted in Postgres.
+ *   - Sandbox live preview: no injection -> falls back to the shared **preview
+ *     client** (`./preview`) and derives the preview's `https://*.grok-sandbox.com`
+ *     origin from the request, so real sign-in works (no demo users). Sessions
+ *     and identities persist in the embedded PGLite DB (same DB as app data);
+ *     the process restart wipes both. Live-preview iframe clients use a bearer
+ *     token (partitioned cookies) — see `client.ts`.
+ *   - Off (`VITE_AUTH_ENABLED=false`, the shipped default): no providers;
+ *     `requireUserId` resolves a dev user with no database configured, and
+ *     throws fail-closed once `DATABASE_URL` is set (see `verify.server.ts`).
+ *
+ * NEVER import this from client code — it pulls in `pg` + the preview secret +
+ * server-only Better Auth internals. The client uses `@/lib/auth/client`;
+ * components read the user via `@/lib/auth/use-current-user`; server functions get
+ * a verified id via `@/lib/auth/middleware`.
+ */
+import { betterAuth } from "better-auth";
+import { bearer, genericOAuth } from "better-auth/plugins";
+import { tanstackStartCookies } from "better-auth/tanstack-start";
+import { getCookie } from "@tanstack/react-start/server";
+import { randomBytes } from "node:crypto";
+import { Pool } from "pg";
+import { ensureDbReady, getPglite } from "../db";
+import { emailAndPasswordEnabled } from "./email-password";
+import { GATE_PROVIDER_ID, gateIdentitySessions } from "./gate-session.server";
+import { GROK_PROVIDERS } from "./providers";
+import { pgliteDialect } from "./pglite-dialect";
+import {
+  GROK_ISSUER_DEFAULT,
+  PREVIEW_ALLOWED_HOSTS,
+  PREVIEW_CLIENT_ID,
+  PREVIEW_CLIENT_SECRET,
+} from "./preview";
+
+// Kick (and share) PGLite bootstrap as soon as the auth server module loads.
+void ensureDbReady();
+
+/**
+ * Preview secret must outlive module reloads: PGLite (and its session rows) is
+ * stored on `globalThis`, so an HMR re-eval of this file must NOT mint a new
+ * signing secret or every existing session becomes invalid mid-dev. Process
+ * restart clears both the secret and PGLite together.
+ */
+const globalAuthRef = globalThis as typeof globalThis & {
+  __grokAuthPreviewSecret__?: string;
+};
+function previewAuthSecret(): string {
+  globalAuthRef.__grokAuthPreviewSecret__ ??= randomBytes(32).toString("hex");
+  return globalAuthRef.__grokAuthPreviewSecret__;
+}
+
+/** Read an env var, treating empty/whitespace as unset. */
+const env = (key: string): string | undefined => {
+  const value = process.env[key]?.trim();
+  return value ? value : undefined;
+};
+
+// Explicit off-switch. The deployer sets `VITE_AUTH_ENABLED=true` when it
+// provisions auth; set it to "false" to force auth off everywhere (dev user).
+const authDisabled = env("VITE_AUTH_ENABLED") === "false";
+
+// Broker federation creds: the deployer injects a per-app client when deployed;
+// otherwise fall back to the shared live-preview client, which the broker accepts
+// for any `*.grok-sandbox.com` callback (see `./preview`).
+const grokIssuer = env("GROK_AUTH_ISSUER") ?? GROK_ISSUER_DEFAULT;
+const grokClientId = env("GROK_AUTH_CLIENT_ID") ?? PREVIEW_CLIENT_ID;
+const grokClientSecret = env("GROK_AUTH_CLIENT_SECRET") ?? PREVIEW_CLIENT_SECRET;
+
+/** True when federated sign-in is active (real auth is enforced). */
+export const authConfigured =
+  !authDisabled && Boolean(grokClientId && grokClientSecret);
+
+// This app's own Better Auth origin. When deployed the deployer injects the
+// public URL. In the sandbox live preview there's no fixed URL (each preview gets
+// a dynamic `*.grok-sandbox.com` host), so we hand Better Auth a dynamic baseURL:
+// it derives the origin per-request from the (proxied) host, validated against the
+// preview allowlist, which makes the OAuth `redirect_uri` the concrete preview URL
+// the broker's preview client accepts.
+const explicitBaseURL = env("BETTER_AUTH_URL");
+// Explicit `string[]` (not a readonly tuple) — Better Auth's DynamicBaseURLConfig
+// requires a mutable `allowedHosts: string[]`.
+const previewAllowedHosts: string[] = [...PREVIEW_ALLOWED_HOSTS];
+// Local `npm run dev` (port 8080 contract). Browsers may send Origin as any of
+// these for the same server — trusting only `localhost` rejects `127.0.0.1` and
+// breaks email/password with "Invalid origin".
+const LOCAL_DEV_ORIGINS: string[] = [
+  "http://localhost:8080",
+  "http://127.0.0.1:8080",
+  "http://[::1]:8080",
+];
+const baseURL = explicitBaseURL ?? {
+  // Include loopback hosts so dynamic baseURL resolves for local email/password
+  // (not only the preview wildcard).
+  allowedHosts: [...previewAllowedHosts, "localhost", "127.0.0.1", "[::1]"],
+  // `auto` → trust both http:// and https:// expansions of allowedHosts
+  // (preview is https; local dev is http).
+  protocol: "auto" as const,
+  fallback: "http://localhost:8080",
+};
+
+// Origins Better Auth accepts on credentialed POSTs (sign-up/sign-in, etc.).
+// Missing entries here surface as FORBIDDEN "Invalid origin".
+const trustedOrigins: string[] = explicitBaseURL
+  ? [explicitBaseURL, ...LOCAL_DEV_ORIGINS]
+  : [
+      // Host wildcards (matched against Origin's host)
+      ...previewAllowedHosts,
+      // Full-origin wildcards (matched against Origin)
+      ...previewAllowedHosts.flatMap((host) => [`https://${host}`, `http://${host}`]),
+      ...LOCAL_DEV_ORIGINS,
+    ];
+
+const databaseUrl = env("DATABASE_URL");
+
+// Static broker OAuth endpoints (skip OIDC discovery on every sign-in / callback).
+// Discovery would cost an extra network hop to the broker before the popup can
+// even redirect to Google/X — the live-preview popup felt stuck on the app for
+// that whole round-trip. These paths match the broker's discovery document.
+const issuerBase = grokIssuer.replace(/\/+$/, "");
+const grokAuthorizationUrl = `${issuerBase}/api/auth/oauth2/authorize`;
+const grokTokenUrl = `${issuerBase}/api/auth/oauth2/token`;
+const grokUserInfoUrl = `${issuerBase}/api/auth/oauth2/userinfo`;
+
+// Real Postgres when `DATABASE_URL` is set (deployed apps), else the app's
+// embedded PGLite (preview) via a Kysely dialect — so Better Auth persists to the
+// SAME DB as app data, including email/password users. Both use the Better Auth
+// schema from `migrations/auth/0001_auth.sql`, copied into `migrations/` when
+// the app turns sign-in on.
+const database = databaseUrl
+  ? new Pool({ connectionString: databaseUrl })
+  : { dialect: pgliteDialect(() => getPglite()), type: "postgres" as const };
+
+/** Session token cookie name — also read by the live-preview popup completion page. */
+export const SESSION_TOKEN_COOKIE = "__Host-grok-auth.session_token";
+
+// Built separately so the `betterAuth({...})` call stays easy to edit without
+// breaking brackets (models often trip on the conditional plugin spread).
+const grokOAuthPlugin = authConfigured
+  ? genericOAuth({
+      config: GROK_PROVIDERS.map(({ providerId, idp }) => ({
+        providerId,
+        clientId: grokClientId as string,
+        clientSecret: grokClientSecret as string,
+        // Prefer static endpoints over `discoveryUrl` so initiating (and
+        // completing) OAuth does not wait on a broker discovery fetch.
+        authorizationUrl: grokAuthorizationUrl,
+        tokenUrl: grokTokenUrl,
+        userInfoUrl: grokUserInfoUrl,
+        scopes: ["openid", "profile", "email"],
+        // `prompt: "login"` forces the broker to re-authenticate against the
+        // upstream on every sign-in instead of silently reusing an existing
+        // broker session. Combined with the broker sending Google
+        // `prompt=select_account`, the user always gets the account chooser
+        // and can pick (or switch) which account to sign in with.
+        authorizationUrlParams: { idp, prompt: "login" },
+      })),
+    })
+  : null;
+
+export const auth = betterAuth({
+  baseURL,
+  // Deployed apps inject BETTER_AUTH_SECRET. Preview: process-stable secret on
+  // globalThis so HMR doesn't invalidate PGLite-backed sessions (see above).
+  secret: env("BETTER_AUTH_SECRET") ?? previewAuthSecret(),
+  database,
+
+  // CSRF / origin check for credentialed auth POSTs (email sign-up/sign-in, …).
+  // See `trustedOrigins` construction above — must cover live preview hosts AND
+  // local loopback variants, or clients get "Invalid origin".
+  trustedOrigins,
+
+  // Encrypt broker-issued OAuth tokens at rest, and treat the broker's upstreams
+  // as trusted first-party identities. The broker owns identity and X emails are
+  // synthetic/unverified, so WITHOUT this a login can fail with
+  // `account_not_linked` (Better Auth refuses to attach an untrusted, unverified
+  // identity to an existing user). Google and X carry DISTINCT emails, so this
+  // never merges them into one user — they stay separate identities.
+  account: {
+    encryptOAuthTokens: true,
+    accountLinking: {
+      enabled: true,
+      trustedProviders: [
+        ...GROK_PROVIDERS.map((p) => p.providerId),
+        GATE_PROVIDER_ID,
+      ],
+      // X's synthetic email is never "verified", so don't gate linking on the
+      // local user's email-verified state.
+      requireLocalEmailVerified: false,
+    },
+  },
+
+  // Cache the session in the short-lived signed `session_data` cookie so reads
+  // (incl. the client's `/get-session`) skip the DB — this shrinks the "loading"
+  // window and reduces auth flicker. See the `auth` skill for the full
+  // flicker-prevention guidance (gate on `isPending`; SSR the session).
+  session: { cookieCache: { enabled: true, maxAge: 300 } },
+
+  // Local email/password — toggled only via `./email-password` (not a plugin).
+  ...(emailAndPasswordEnabled ? { emailAndPassword: { enabled: true } } : {}),
+
+  // `__Host-` prefixed cookies: the browser REFUSES any same-named cookie that
+  // carries a `Domain` attribute, so a sibling `*.grok.me` app cannot "toss" a
+  // `Domain=.grok.me` session cookie onto this app. `__Host-` requires Secure +
+  // Path=/ + no Domain; Better Auth otherwise uses `__Secure-` (which permits
+  // Domain), so we drop its auto prefix (`useSecureCookies: false`) and set
+  // Secure + the names ourselves. (Browsers allow Secure cookies on
+  // `http://localhost`, so local dev still works.)
+  advanced: {
+    useSecureCookies: false,
+    defaultCookieAttributes: { secure: true, sameSite: "lax", path: "/" },
+    cookies: {
+      session_token: { name: SESSION_TOKEN_COOKIE },
+      session_data: { name: "__Host-grok-auth.session_data" },
+      account_data: { name: "__Host-grok-auth.account_data" },
+      dont_remember: { name: "__Host-grok-auth.dont_remember" },
+    },
+  },
+
+  plugins: [
+    gateIdentitySessions(),
+
+    // One genericOAuth provider per upstream (when auth is on), all federating
+    // to the broker with the SAME client and differing only by the `idp` hint.
+    ...(grokOAuthPlugin ? [grokOAuthPlugin] : []),
+
+    // Accept `Authorization: Bearer <session-token>` as an alternative to the
+    // cookie. Needed for the LIVE PREVIEW: the app runs in an embedded iframe
+    // where cookies are partitioned, so after popup sign-in it authenticates with
+    // a bearer token instead (see `client.ts` / the `auth` skill). The hook only
+    // fires when an Authorization header is present, so the cookie path
+    // (deployed apps) is unaffected.
+    bearer(),
+
+    // Bridges Better Auth's Set-Cookie into TanStack Start responses. MUST be
+    // last so it runs after every other plugin's hooks.
+    tanstackStartCookies(),
+  ],
+});
+
+export function readSessionToken(): string | null {
+  return getCookie(SESSION_TOKEN_COOKIE) ?? null;
+}
+
+// Re-exported for convenience; the array lives in the dependency-free
+// `providers.ts` so the client can import it too.
+export { GROK_PROVIDERS } from "./providers";
+</code></pre>
+</section>
+<section data-file="src/lib/auth/sign-in-gate.test.ts">
+<h2>src/lib/auth/sign-in-gate.test.ts</h2>
+<pre><code>import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { resolveSignInGateState } from "./sign-in-gate.ts";
+
+describe("resolveSignInGateState", () => {
+  it("is pending while the session check is in flight, user or not", () => {
+    assert.equal(
+      resolveSignInGateState({ isPending: true, hasUser: false }),
+      "pending",
+    );
+    assert.equal(
+      resolveSignInGateState({ isPending: true, hasUser: true }),
+      "pending",
+    );
+  });
+
+  it("is signed_in once a user is present", () => {
+    assert.equal(
+      resolveSignInGateState({ isPending: false, hasUser: true }),
+      "signed_in",
+    );
+  });
+
+  it("is signed_out only after the check resolved with no user", () => {
+    assert.equal(
+      resolveSignInGateState({ isPending: false, hasUser: false }),
+      "signed_out",
+    );
+  });
+});
+</code></pre>
+</section>
+<section data-file="src/lib/auth/sign-in-gate.ts">
+<h2>src/lib/auth/sign-in-gate.ts</h2>
+<pre><code>export type SignInGateState = "pending" | "signed_in" | "signed_out";
+
+export type SignInGateInput = {
+  isPending: boolean;
+  hasUser: boolean;
+};
+
+export function resolveSignInGateState(
+  input: SignInGateInput,
+): SignInGateState {
+  if (input.isPending) return "pending";
+  return input.hasUser ? "signed_in" : "signed_out";
+}
+</code></pre>
+</section>
+<section data-file="src/lib/auth/use-current-user.ts">
+<h2>src/lib/auth/use-current-user.ts</h2>
+<pre><code>import { useMemo } from "react";
+import { authClient, authEnabled } from "./client";
+
+/** Normalized user shape used across the app, auth on or off. */
+export type AppUser = {
+  id: string;
+  displayName: string | null;
+  primaryEmail: string | null;
+  profileImageUrl: string | null;
+  /** True when this is the sandbox/dev fallback (auth not configured). */
+  isDevFallback: boolean;
+};
+
+/**
+ * Stable fallback user, used ONLY when auth is disabled
+ * (`VITE_AUTH_ENABLED=false`, the shipped default). With auth on, the sandbox
+ * live preview does real sign-in via the baked preview client. Its id is
+ * `"dev-user"` — the SAME id `verify.server.ts` returns server-side — so per-user
+ * rows written in that mode belong to one consistent owner.
+ */
+export const DEV_USER: AppUser = {
+  id: "dev-user",
+  displayName: "Dev User",
+  primaryEmail: "dev@example.com",
+  profileImageUrl: null,
+  isDevFallback: true,
+};
+
+/** `useCurrentUserState()` result: the user plus the session-loading flag. */
+export type CurrentUserState = {
+  /** The user — `null` BOTH while the session loads and when signed out. */
+  user: AppUser | null;
+  /** True while the session is still resolving — don't treat `user: null` as signed out yet. */
+  isPending: boolean;
+};
+
+const DEV_STATE: CurrentUserState = { user: DEV_USER, isPending: false };
+
+/**
+ * Current user + loading state. Same behavior in live preview and when deployed:
+ *   - Auth enabled -> the real signed-in user; `user` is `null` while
+ *                            the session resolves (`isPending: true`) and when
+ *                            signed out (`isPending: false`). Session comes from
+ *                            Better Auth `useSession()` → `/api/auth/get-session`
+ *                            (cookie when deployed; bearer in live preview).
+ *   - Auth disabled (`VITE_AUTH_ENABLED=false`) -> `DEV_USER`, never pending.
+ *
+ * Protect a route by waiting out `isPending` before acting on `user` —
+ * redirecting on `user: null` alone bounces signed-in visitors to sign-in on
+ * every hard reload:
+ *
+ *   import { RedirectToSignIn } from "@/lib/auth/gates";
+ *   const { user, isPending } = useCurrentUserState();
+ *   if (isPending) return null;              // still resolving — don't redirect yet
+ *   if (!user) return <RedirectToSignIn />;  // definitely signed out
+ *
+ * `authEnabled` is a module-level constant fixed at load, so the guarded hook
+ * call keeps a stable hook order across every render of a given component.
+ */
+export function useCurrentUserState(): CurrentUserState {
+  if (!authEnabled) return DEV_STATE;
+  // eslint-disable-next-line react-hooks/rules-of-hooks -- authEnabled is constant for the app's lifetime
+  return useSessionUserState();
+}
+
+function useSessionUserState(): CurrentUserState {
+  const { data, isPending } = authClient.useSession();
+  const id = data?.user.id;
+  const displayName = data?.user.name ?? null;
+  const primaryEmail = data?.user.email ?? null;
+  const profileImageUrl = data?.user.image ?? null;
+  const user = useMemo<AppUser | null>(
+    () => (id ? { id, displayName, primaryEmail, profileImageUrl, isDevFallback: false } : null),
+    [id, displayName, primaryEmail, profileImageUrl],
+  );
+  return useMemo(() => ({ user, isPending }), [user, isPending]);
+}
+
+/**
+ * Convenience view of `useCurrentUserState().user` for display (e.g.
+ * `user?.displayName ?? "Guest"`). NOTE: `null` means *loading OR signed out* —
+ * for redirects/guards use `useCurrentUserState()` and check `isPending`.
+ */
+export function useCurrentUser(): AppUser | null {
+  return useCurrentUserState().user;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/auth/verify.server.ts">
+<h2>src/lib/auth/verify.server.ts</h2>
+<pre><code>import { getRequest } from "@tanstack/react-start/server";
+import { gateIdentityEnabled } from "./gate-identity.server";
+import { auth, authConfigured } from "./server";
+
+/**
+ * Server-side session resolution (server-only).
+ *
+ * Because this app runs its OWN Better Auth at same-origin `/api/auth/*`, the
+ * session cookie is sent with every request to this app — server functions AND
+ * SSR loaders included. So we resolve the user straight from the request cookies
+ * via `auth.api.getSession` (no client-minted JWT needed). Never trust a
+ * client-supplied user id — only the result of this verification.
+ */
+
+/** True when a real database is configured server-side. */
+const databaseConfigured = Boolean(process.env.DATABASE_URL?.trim());
+
+/** Re-export so callers can branch on it without importing `server.ts`. */
+export { authConfigured };
+
+if (databaseConfigured && !authConfigured) {
+  console.error(
+    "[auth] DATABASE_URL is set but auth is disabled (VITE_AUTH_ENABLED=false) " +
+      "— requireUserId() will reject every request (fail closed) rather than " +
+      "share one dev user on a real database.",
+  );
+}
+
+/** Dev fallback user id, used only when auth is disabled (VITE_AUTH_ENABLED=false). */
+export const DEV_USER_ID = "dev-user";
+
+/**
+ * Thrown by `requireUserId` when the caller has no valid session. Carries
+ * `status: 401`; the message is a stable contract — match
+ * `err.message === "Unauthorized"` client-side to send the visitor to sign-in.
+ */
+export class UnauthorizedError extends Error {
+  readonly status = 401;
+  constructor() {
+    super("Unauthorized");
+    this.name = "UnauthorizedError";
+  }
+}
+
+export type VerifiedUser = { id: string; email: string | null };
+
+/**
+ * Resolve the signed-in user from the current request, or `null` when auth isn't
+ * configured / nobody is signed in. Safe to call from server functions and SSR
+ * loaders.
+ *
+ * `bearerToken` is for the LIVE PREVIEW: the app runs in a partitioned iframe
+ * whose cookies don't reach the server, so `authMiddleware` forwards the session
+ * as a bearer token, which we present as `Authorization: Bearer …` (the `bearer`
+ * plugin resolves it). When deployed no token is passed and the cookie is used.
+ */
+export async function getSessionUser(
+  bearerToken?: string,
+): Promise<VerifiedUser | null> {
+  if (!authConfigured && !gateIdentityEnabled()) return null;
+  const request = getRequest();
+  if (!request) return null;
+  let headers = request.headers;
+  if (bearerToken) {
+    headers = new Headers(request.headers);
+    headers.set("Authorization", `Bearer ${bearerToken}`);
+  }
+  const session = await auth.api.getSession({ headers });
+  if (!session?.user) return null;
+  return { id: session.user.id, email: session.user.email ?? null };
+}
+
+/**
+ * Resolve the current user id for a server function, or throw when unauthorized.
+ * Prefer `authMiddleware` (`./middleware`), which calls this for you.
+ * - Auth enabled -> the verified session user id; throws
+ *   `UnauthorizedError` when signed out. Works in the sandbox preview too (real
+ *   sign-in via the baked preview client).
+ * - Auth disabled (`VITE_AUTH_ENABLED=false`) + `DATABASE_URL` set -> throw (fail
+ *   closed): one shared dev user on a real database would let every visitor
+ *   read/write everyone's rows.
+ * - Auth disabled + no database -> the shared dev user id.
+ */
+export async function requireUserId(bearerToken?: string): Promise<string> {
+  if (!authConfigured && !gateIdentityEnabled()) {
+    if (databaseConfigured) {
+      throw new Error(
+        "Auth is disabled (VITE_AUTH_ENABLED=false) but DATABASE_URL is set — " +
+          "refusing to fall back to the shared dev user against a real database.",
+      );
+    }
+    return DEV_USER_ID;
+  }
+  const user = await getSessionUser(bearerToken);
+  if (!user) throw new UnauthorizedError();
+  return user.id;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/banana.ts">
+<h2>src/lib/banana.ts</h2>
+<pre><code>import { useSyncExternalStore } from "react";
+import { inspectIssuer, liveMarket, type IssuerReport } from "@/lib/ledger";
+import { allTokens, applyLiveQuote, marketStore } from "@/lib/market";
+import { isClassicAddress } from "@/lib/wallets";
+
+type Snap = { version: number; byIssuer: Record<string, IssuerReport> };
+
+let snap: Snap = { version: 0, byIssuer: {} };
+const listeners = new Set<() => void>();
+let started = false;
+
+function publish(byIssuer: Record<string, IssuerReport>) {
+  snap = { version: snap.version + 1, byIssuer };
+  for (const listener of listeners) listener();
+}
+
+export function useBanana(issuer: string) {
+  const state = useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => snap,
+    () => snap,
+  );
+  return state.byIssuer[issuer] ?? null;
+}
+
+export function noteLocal(issuer: string, report: IssuerReport) {
+  if (!issuer || snap.byIssuer[issuer]?.flagged) return;
+  publish({ ...snap.byIssuer, [issuer]: report });
+}
+
+const screened = new Set<string>();
+
+export function screenIssuer(issuer: string) {
+  if (!issuer || snap.byIssuer[issuer] || screened.has(issuer)) return;
+  screened.add(issuer);
+  void inspectIssuer({ data: { issuer } })
+    .then((report) => publish({ ...snap.byIssuer, [issuer]: report }))
+    .catch(() => {
+      screened.delete(issuer);
+    });
+}
+
+export function bootBanana() {
+  if (started || typeof window === "undefined") return;
+  started = true;
+  void scan();
+  window.setInterval(() => void scan(), 90_000);
+}
+
+async function scan() {
+  const tokens = allTokens();
+  const issuers = [...new Set(tokens.map((token) => token.issuer))];
+  const next = { ...snap.byIssuer };
+  for (const issuer of issuers) {
+    if (!(await isClassicAddress(issuer))) continue;
+    try {
+      next[issuer] = await inspectIssuer({ data: { issuer } });
+    } catch {
+      /* keep the last report */
+    }
+  }
+  publish(next);
+  const xrpUsd = marketStore.getSnap().xrpUsd;
+  for (const token of tokens) {
+    if (!token.live || !token.currency) continue;
+    try {
+      const book = await liveMarket({ data: { currency: token.currency, issuer: token.issuer } });
+      if (book.askXrp > 0) applyLiveQuote(token.symbol, book.askXrp * xrpUsd);
+    } catch {
+      /* the paper quote stays until the next pass */
+    }
+  }
+}
+</code></pre>
+</section>
+<section data-file="src/lib/cn.ts">
+<h2>src/lib/cn.ts</h2>
+<pre><code>import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+</code></pre>
+</section>
+<section data-file="src/lib/db.ts">
+<h2>src/lib/db.ts</h2>
+<pre><code>import { pendingMigrations } from "../../scripts/migration-plan.mjs";
+
+/** Which database backend is active. */
+export type DbSource = "neon" | "pglite";
+
+// An empty/whitespace DATABASE_URL (an easy misconfig in deploy UIs) must mean
+// "unset" — otherwise production would silently run on the PGLite fallback.
+const rawDatabaseUrl =
+  typeof process !== "undefined" ? process.env.DATABASE_URL : undefined;
+const databaseUrl =
+  rawDatabaseUrl && rawDatabaseUrl.trim() ? rawDatabaseUrl : undefined;
+
+/**
+ * Active backend: real **Neon** when `DATABASE_URL` is set (deployed / configured
+ * sandbox), otherwise a local embedded **PGLite** (Postgres compiled to WASM) so
+ * the app has a working database even with nothing configured — the live preview
+ * included. Swap in Neon later by just setting `DATABASE_URL`; no code changes.
+ */
+export const dbSource: DbSource = databaseUrl ? "neon" : "pglite";
+
+/**
+ * Minimal shared SQL surface, satisfied by both Neon and PGLite. Both the
+ * tagged-template and `.query()` forms resolve to an array of row objects:
+ *
+ *   const sql = await getSql();
+ *   const rows = await sql`select * from todos where id = ${id}`; // parameterized
+ *   const rows2 = await sql.query("select * from todos where id = $1", [id]);
+ */
+export interface Sql {
+  <T = Record<string, unknown>>(
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ): Promise<T[]>;
+  query<T = Record<string, unknown>>(
+    text: string,
+    params?: unknown[],
+  ): Promise<T[]>;
+}
+
+/**
+ * Init state lives on globalThis as promises: dev HMR creates new instances of
+ * this module, and two instances racing module-level state would open a second
+ * pool or run two concurrent PGLite migration passes (whose duplicate
+ * `_migrations` insert rejects — and would get memoized, poisoning every later
+ * `getSql()`). A failed init clears its slot so the next call retries.
+ */
+const globalRef = globalThis as typeof globalThis & {
+  __pgSqlPromise__?: Promise<Sql>;
+  __pgliteInstance__?: Promise<import("@electric-sql/pglite").PGlite>;
+  __pgliteMigrateChain__?: Promise<void>;
+};
+
+/**
+ * Result-type parity: Postgres sends every value as text plus a type OID — the
+ * JS value is the DRIVER's parsing choice, and pg and PGLite disagree (pg:
+ * int8 -> string, date -> local-midnight Date; PGLite: int8 -> BigInt, which
+ * JSON.stringify rejects, date -> UTC Date). Normalize both so preview and
+ * production return identical, JSON-safe shapes:
+ *   int8/bigint (incl. count(*)) -> number (past 2^53 loses precision — cast
+ *                                   `::text` if you ever need huge integers)
+ *   date                         -> 'YYYY-MM-DD' string
+ *   interval                     -> Postgres interval text
+ * numeric already comes back as a string on both (arbitrary precision).
+ */
+const OID_INT8 = 20;
+const OID_DATE = 1082;
+const OID_INTERVAL = 1186;
+const identity = (v: string) => v;
+
+type Run = <T>(text: string, params: unknown[]) => Promise<T[]>;
+
+/** Wrap a query runner in the tagged-template + `.query()` `Sql` surface. */
+function toSql(run: Run): Sql {
+  const sql = (async <T = Record<string, unknown>>(
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ): Promise<T[]> => {
+    // Rebuild with $1, $2, … placeholders so values stay parameterized.
+    let text = strings[0];
+    for (let i = 0; i < values.length; i += 1) text += `$${i + 1}${strings[i + 1]}`;
+    return run<T>(text, values);
+  }) as unknown as Sql;
+  sql.query = <T = Record<string, unknown>>(text: string, params: unknown[] = []) =>
+    run<T>(text, params);
+  return sql;
+}
+
+function createNeonSql(): Promise<Sql> {
+  globalRef.__pgSqlPromise__ ??= (async () => {
+    // Regular Postgres driver: node-postgres (`pg`) — works directly with Neon's
+    // pooled endpoint. One pool per process; warm serverless instances reuse it.
+    const { Pool, types } = await import("pg");
+    types.setTypeParser(OID_INT8, Number);
+    types.setTypeParser(OID_DATE, identity);
+    types.setTypeParser(OID_INTERVAL, identity);
+    const pool = new Pool({ connectionString: databaseUrl });
+    return toSql(async <T>(text: string, params: unknown[]) => {
+      const res = await pool.query(text, params);
+      return res.rows as T[];
+    });
+  })().catch((err) => {
+    globalRef.__pgSqlPromise__ = undefined;
+    throw err;
+  });
+  return globalRef.__pgSqlPromise__;
+}
+
+async function createPgliteSql(): Promise<Sql> {
+  // Embedded Postgres, imported on demand so it never loads on the Neon path.
+  // One in-memory instance per process, shared across HMR module instances, so
+  // data survives source edits (it resets on dev-server restart).
+  globalRef.__pgliteInstance__ ??= (async () => {
+    const { PGlite } = await import("@electric-sql/pglite");
+    const pg = new PGlite({
+      parsers: {
+        [OID_INT8]: Number,
+        [OID_DATE]: identity,
+        [OID_INTERVAL]: identity,
+      },
+    });
+    await pg.waitReady;
+    await pg.exec(
+      "create table if not exists _migrations (name text primary key, applied_at timestamptz not null default now())",
+    );
+    return pg;
+  })().catch((err) => {
+    globalRef.__pgliteInstance__ = undefined;
+    throw err;
+  });
+  const pg = await globalRef.__pgliteInstance__;
+
+  // Apply migrations/ (the single schema source) so preview matches production.
+  // SQL is inlined by the bundler via import.meta.glob (no runtime fs); applied
+  // files are tracked in _migrations. The glob does not descend, so the opt-in
+  // auth schema under migrations/auth/ stays out. Runs once per module instance
+  // — so an HMR reload after adding a migration file applies it live — with
+  // passes serialized on a global chain so concurrent callers never
+  // double-apply.
+  const migrate = async (): Promise<void> => {
+    const migrations = import.meta.glob("/migrations/*.sql", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>;
+    const doneRows = await pg.query<{ name: string }>(
+      "select name from _migrations",
+    );
+    const done = doneRows.rows.map((r) => r.name);
+    for (const { name, path } of pendingMigrations(Object.keys(migrations), done)) {
+      // Apply + record atomically (parity with scripts/migrate.mjs) so a failed
+      // statement can't leave a file half-applied but untracked.
+      await pg.transaction(async (tx) => {

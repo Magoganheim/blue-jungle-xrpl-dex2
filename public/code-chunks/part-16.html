@@ -1,0 +1,1000 @@
+  // Floor for chrome Back: only the first install in a fresh history stack is
+  // root. Full document navigations reinstall this bridge on a deep URL; if we
+  // re-stamped that entry as root, Back would no-op while earlier in-preview
+  // history still exists. Preserve an existing tag (bfcache / SPA remount).
+  try {
+    const current = window.history.state;
+    const alreadyTagged =
+      current !== null &&
+      typeof current === "object" &&
+      Object.prototype.hasOwnProperty.call(current, ROOT_STATE_KEY);
+    if (!alreadyTagged) {
+      const isRoot = window.history.length <= 1;
+      const marked =
+        current && typeof current === "object"
+          ? { ...current, [ROOT_STATE_KEY]: isRoot }
+          : { [ROOT_STATE_KEY]: isRoot };
+      originalReplaceState(marked, "", window.location.href);
+    }
+  } catch {
+    // ignore if the document cannot be marked
+  }
+
+  const post = (message: object) => {
+    window.parent.postMessage(message, parentOrigin);
+  };
+
+  const reportLocation = () => {
+    post({
+      channel: PREVIEW_BRIDGE_CHANNEL,
+      version: PREVIEW_BRIDGE_VERSION,
+      type: "location",
+      path: window.location.pathname || "/",
+      search: window.location.search,
+      hash: window.location.hash,
+    });
+  };
+
+  const reportRoutes = () => {
+    const paths = options.getRoutePaths?.() ?? [];
+    post({
+      channel: PREVIEW_BRIDGE_CHANNEL,
+      version: PREVIEW_BRIDGE_VERSION,
+      type: "routes",
+      paths,
+    });
+  };
+
+  const defaultNavigate = (path: string) => {
+    if (!isSafeBridgePath(path)) return;
+    try {
+      const url = new URL(path, window.location.origin);
+      if (url.origin !== window.location.origin) return;
+      const next = `${url.pathname}${url.search}${url.hash}`;
+      window.history.pushState(window.history.state, "", next);
+      window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
+    } catch {
+      // ignore malformed paths
+    }
+  };
+
+  const navigate = (path: string) => {
+    if (!isSafeBridgePath(path)) return;
+    if (options.navigate) {
+      options.navigate(path);
+      return;
+    }
+    defaultNavigate(path);
+  };
+
+  const announce = () => {
+    reportLocation();
+    reportRoutes();
+    post({
+      channel: PREVIEW_BRIDGE_CHANNEL,
+      version: PREVIEW_BRIDGE_VERSION,
+      type: "ready",
+    });
+  };
+
+  // Host re-handshake: it may have (re)mounted after our install-time
+  // announce, or asked before we hydrated. Announce again.
+  const onHello = (data: unknown) => {
+    if (!HelloSchema.safeParse(data).success) return;
+    announce();
+  };
+
+  const onNavigate = (data: unknown) => {
+    const parsed = NavigateSchema.safeParse(data);
+    if (!parsed.success) return;
+    navigate(parsed.data.path);
+    // Router navigations often update location asynchronously; report after a tick.
+    queueMicrotask(reportLocation);
+  };
+
+  const onHistory = (data: unknown) => {
+    const parsed = HistorySchema.safeParse(data);
+    if (!parsed.success) return;
+    // Do not history.go(-1) off the first entry — that leaves the preview.
+    if (parsed.data.delta === -1 && isAtHistoryRoot()) return;
+    // Location sync comes from the popstate listener once history settles.
+    window.history.go(parsed.data.delta);
+  };
+
+  const onConnectorTokenReady = (data: unknown) => {
+    if (!ConnectorTokenReadySchema.safeParse(data).success) return;
+    window.dispatchEvent(new Event(CONNECTOR_TOKEN_READY_EVENT));
+  };
+
+  const hostMessageHandlers = new Map<string, (data: unknown) => void>([
+    ["hello", onHello],
+    ["navigate", onNavigate],
+    ["history", onHistory],
+    ["connector-token-ready", onConnectorTokenReady],
+  ]);
+
+  const onMessage = (event: MessageEvent) => {
+    if (event.source !== window.parent) return;
+    if (event.origin !== parentOrigin) return;
+
+    const envelope = EnvelopeSchema.safeParse(event.data);
+    if (!envelope.success || envelope.data.version !== PREVIEW_BRIDGE_VERSION) return;
+    hostMessageHandlers.get(envelope.data.type)?.(event.data);
+  };
+
+  const onPopState = () => {
+    reportLocation();
+  };
+
+  // Same-document `#` navigations fire hashchange, not popstate / pushState.
+  const onHashChange = () => {
+    reportLocation();
+  };
+
+  // Patch history so in-app SPA navigations sync the host address bar.
+  window.history.pushState = (data, unused, url) => {
+    const next =
+      data && typeof data === "object"
+        ? { ...data, [ROOT_STATE_KEY]: false }
+        : data;
+    originalPushState(next, unused, url);
+    reportLocation();
+  };
+  window.history.replaceState = (data, unused, url) => {
+    const next =
+      isAtHistoryRoot()
+        ? {
+            ...(data && typeof data === "object" ? data : {}),
+            [ROOT_STATE_KEY]: true,
+          }
+        : data;
+    originalReplaceState(next, unused, url);
+    reportLocation();
+  };
+
+  window.addEventListener("message", onMessage);
+  window.addEventListener("popstate", onPopState);
+  window.addEventListener("hashchange", onHashChange);
+
+  announce();
+
+  return () => {
+    window.removeEventListener("message", onMessage);
+    window.removeEventListener("popstate", onPopState);
+    window.removeEventListener("hashchange", onHashChange);
+    window.history.pushState = originalPushState;
+    window.history.replaceState = originalReplaceState;
+  };
+}
+
+/** Collect static path patterns from a TanStack route tree (best-effort). */
+export function collectRoutePathsFromTree(routeTree: unknown): string[] {
+  const paths = new Set<string>();
+
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    const record = node as {
+      fullPath?: unknown;
+      path?: unknown;
+      children?: unknown;
+    };
+    const full =
+      typeof record.fullPath === "string"
+        ? record.fullPath
+        : typeof record.path === "string"
+          ? record.path
+          : null;
+    if (full !== null && full !== "") {
+      paths.add(full.startsWith("/") ? full : `/${full}`);
+    } else if (full === "") {
+      paths.add("/");
+    }
+    const children = record.children;
+    if (Array.isArray(children)) {
+      for (const child of children) walk(child);
+    } else if (children && typeof children === "object") {
+      for (const child of Object.values(children as Record<string, unknown>)) {
+        walk(child);
+      }
+    }
+  };
+
+  walk(routeTree);
+  return [...paths];
+}
+</code></pre>
+</section>
+<section data-file="src/lib/preview-path-prefix.test.ts">
+<h2>src/lib/preview-path-prefix.test.ts</h2>
+<pre><code>import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { prefixRewrite, previewPathPrefix } from "./preview-path-prefix.ts";
+
+const PORT = "/hds-up68yqz8egcm-6014-7b575";
+
+describe("previewPathPrefix", () => {
+  it("reads the port id segment on path-based preview hosts", () => {
+    assert.equal(previewPathPrefix("preview.grokgsac.com", `${PORT}/`), PORT);
+    assert.equal(previewPathPrefix("Preview.Grok.GenAI.mil", `${PORT}/about`), PORT);
+    assert.equal(previewPathPrefix("preview.grok.mil", PORT), PORT);
+  });
+
+  it("ignores other hosts and paths without a port id", () => {
+    assert.equal(previewPathPrefix("abc.grok-sandbox.com", `${PORT}/`), undefined);
+    assert.equal(previewPathPrefix("localhost", `${PORT}/`), undefined);
+    assert.equal(previewPathPrefix("preview.grokgsac.com", "/about"), undefined);
+    assert.equal(previewPathPrefix("preview.grokgsac.com", "/hds-abc-web-x1/"), undefined);
+    assert.equal(previewPathPrefix("preview.grokgsac.com", `${PORT}.js`), undefined);
+  });
+});
+
+describe("prefixRewrite", () => {
+  const rewrite = prefixRewrite(PORT);
+  const run = (fn: typeof rewrite.input, href: string) =>
+    String(fn?.({ url: new URL(href, "https://preview.grokgsac.com") }));
+
+  it("strips the prefix on input", () => {
+    assert.equal(run(rewrite.input, PORT), "https://preview.grokgsac.com/");
+    assert.equal(run(rewrite.input, `${PORT}/a?b=1#c`), "https://preview.grokgsac.com/a?b=1#c");
+    assert.equal(run(rewrite.input, "/other"), "https://preview.grokgsac.com/other");
+  });
+
+  it("adds the prefix on output", () => {
+    assert.equal(run(rewrite.output, "/a?b=1"), `https://preview.grokgsac.com${PORT}/a?b=1`);
+    assert.equal(run(rewrite.output, "/"), `https://preview.grokgsac.com${PORT}/`);
+  });
+});
+</code></pre>
+</section>
+<section data-file="src/lib/preview-path-prefix.ts">
+<h2>src/lib/preview-path-prefix.ts</h2>
+<pre><code>import type { LocationRewrite } from "@tanstack/react-router";
+
+/**
+ * Path-based preview hosts serve the dev server under `/{port_id}/` and strip
+ * that prefix before forwarding, so SSR sees `/` while the browser URL keeps the
+ * prefix. TanStack Start resets `basepath` on hydration, so a `rewrite` keeps
+ * client routing and generated links aligned with the public URL.
+ */
+const PATH_BASED_PREVIEW_HOSTS = new Set([
+  "preview.grok.genai.mil",
+  "preview.grok.mil",
+  "preview.grokgsac.com",
+]);
+
+const PORT_ID_PREFIX = /^\/hds-[a-z0-9]+-\d+-[a-z0-9]+(?=\/|$)/i;
+
+export function previewPathPrefix(hostname: string, pathname: string): string | undefined {
+  if (!PATH_BASED_PREVIEW_HOSTS.has(hostname.toLowerCase())) return undefined;
+  return PORT_ID_PREFIX.exec(pathname)?.[0];
+}
+
+export function prefixRewrite(prefix: string): LocationRewrite {
+  return {
+    input: ({ url }) => {
+      if (url.pathname === prefix) url.pathname = "/";
+      else if (url.pathname.startsWith(`${prefix}/`))
+        url.pathname = url.pathname.slice(prefix.length);
+      return url;
+    },
+    output: ({ url }) => {
+      url.pathname = `${prefix}${url.pathname}`;
+      return url;
+    },
+  };
+}
+
+export function previewPathRewrite(): LocationRewrite | undefined {
+  if (typeof window === "undefined") return undefined;
+  const prefix = previewPathPrefix(window.location.hostname, window.location.pathname);
+  return prefix ? prefixRewrite(prefix) : undefined;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/prints.ts">
+<h2>src/lib/prints.ts</h2>
+<pre><code>import { createServerFn } from "@tanstack/react-start";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { allTokens, marketStore } from "@/lib/market";
+
+export type LiveCandle = { t: number; o: number; h: number; l: number; c: number };
+export type LivePrint = {
+  id: string;
+  side: "buy" | "sell";
+  xrp: number;
+  tokenAmt: number;
+  priceXrp: number;
+  ts: number;
+  who: string;
+  hash: string;
+  amm: boolean;
+};
+
+export type ChartRange = "1D" | "7D" | "1M" | "3M";
+export type ChartInterval = "1m" | "15m" | "1h" | "4h" | "1d";
+
+const RANGES = new Set<ChartRange>(["1D", "7D", "1M", "3M"]);
+const INTERVALS = new Set<ChartInterval>(["1m", "15m", "1h", "4h", "1d"]);
+const CHART_MS = 45_000;
+const PRINT_MS = 20_000;
+const SPARK_MS = 3 * 60_000;
+const SPARK_ERR_MS = 25_000;
+
+type Hit<T> = { at: number; ttl: number; value: T };
+
+const chartCache = new Map<string, Hit<LiveCandle[]>>();
+const printCache = new Map<string, Hit<LivePrint[]>>();
+const sparkCache = new Map<string, Hit<number[]>>();
+
+let nextAt = 0;
+
+export function chartId(token: { md5?: string; issuer?: string; currency?: string }) {
+  const md5 = (token.md5 ?? "").toLowerCase();
+  if (/^[a-f0-9]{32}$/.test(md5)) return md5;
+  const issuer = token.issuer ?? "";
+  const currency = (token.currency ?? "").toUpperCase();
+  if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer)) return "";
+  if (!/^[A-Z0-9]{3}$/.test(currency) && !/^[A-F0-9]{40}$/.test(currency)) return "";
+  return `${issuer}_${currency}`;
+}
+
+function cleanId(value: string) {
+  return chartId({ md5: value, issuer: value.split("_")[0], currency: value.split("_").slice(1).join("_") });
+}
+
+export type OfficialMoves = {
+  change1h: number | null;
+  change6h: number | null;
+  change12h: number | null;
+  change24h: number | null;
+};
+
+const moveCache = new Map<string, { at: number; value: OfficialMoves }>();
+
+export const tokenMoves = createServerFn({ method: "POST" })
+  .validator((input: { id?: string }) => {
+    const id = cleanId(input?.id ?? "");
+    if (!id) throw new Error("Bad token.");
+    return { id };
+  })
+  .handler(async ({ data }) => {
+    const hit = moveCache.get(data.id);
+    if (hit && Date.now() - hit.at < 15_000) return hit.value;
+    const value = await pullMoves(data.id);
+    moveCache.set(data.id, { at: Date.now(), value });
+    return value;
+  });
+
+async function pullMoves(id: string): Promise<OfficialMoves> {
+  const [card, candles] = await Promise.all([
+    getJson(`https://api.xrpl.to/v1/token/${encodeURIComponent(id)}?skip_metrics=true`).catch(() => ({}) as Record<string, unknown>),
+    pullXrpWindow(id).catch(() => [] as LiveCandle[]),
+  ]);
+  const token = card.token && typeof card.token === "object" ? (card.token as Record<string, unknown>) : {};
+  return {
+    change1h: percent(token.pro1h) ?? windowMove(candles, 1),
+    change6h: windowMove(candles, 6),
+    change12h: windowMove(candles, 12),
+    change24h: percent(token.pro24h) ?? windowMove(candles, 24),
+  };
+}
+
+function percent(value: unknown) {
+  if (value == null || value === "") return null;
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+
+function windowMove(candles: LiveCandle[], hours: number) {
+  if (candles.length < 2) return null;
+  const last = candles[candles.length - 1];
+  if (!last || !(last.c > 0)) return null;
+  const target = last.t - hours * 3_600_000;
+  let base: LiveCandle | null = null;
+  for (const candle of candles) {
+    if (candle.t <= target) base = candle;
+    else break;
+  }
+  if (!base || !(base.c > 0) || last.t - base.t < hours * 3_600_000 * 0.9) return null;
+  return (last.c / base.c - 1) * 100;
+}
+
+async function pullXrpWindow(id: string) {
+  const url = `https://api.xrpl.to/v1/ohlc/${encodeURIComponent(id)}?range=1D&interval=5m&vs_currency=XRP&skip_metrics=true`;
+  return parseOhlc(await getJson(url));
+}
+
+export function useOfficialMoves(id: string) {
+  const [moves, setMoves] = useState<OfficialMoves | null>(null);
+  useEffect(() => {
+    if (!id) return;
+    let dead = false;
+    const load = () => {
+      void tokenMoves({ data: { id } })
+        .then((value) => {
+          if (!dead) setMoves(value);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(load, 20_000);
+    return () => {
+      dead = true;
+      window.clearInterval(timer);
+    };
+  }, [id]);
+  return id ? moves : null;
+}
+
+export const tokenChart = createServerFn({ method: "POST" })
+  .validator((input: { id?: string; range?: string; interval?: string }) => {
+    const id = cleanId(input?.id ?? "");
+    const range = input?.range as ChartRange;
+    const interval = input?.interval as ChartInterval;
+    if (!id || !RANGES.has(range) || !INTERVALS.has(interval)) throw new Error("Bad chart.");
+    return { id, range, interval };
+  })
+  .handler(async ({ data }) => {
+    const key = `${data.id}|${data.range}|${data.interval}`;
+    const hit = chartCache.get(key);
+    if (hit && Date.now() - hit.at < hit.ttl) return { candles: hit.value, ok: true as const };
+    try {
+      const candles = await pullChart(data.id, data.range, data.interval);
+      chartCache.set(key, { at: Date.now(), ttl: data.interval === "1m" ? 20_000 : CHART_MS, value: candles });
+      return { candles, ok: true as const };
+    } catch {
+      if (hit) return { candles: hit.value, ok: true as const };
+      return { candles: [] as LiveCandle[], ok: false as const };
+    }
+  });
+
+export const tokenPrints = createServerFn({ method: "POST" })
+  .validator((input: { id?: string; currency?: string }) => {
+    const id = cleanId(input?.id ?? "");
+    const currency = (input?.currency ?? "").trim().toUpperCase();
+    if (!id) throw new Error("Bad tape.");
+    if (currency && !/^[A-Z0-9]{3}$/.test(currency) && !/^[A-F0-9]{40}$/.test(currency)) throw new Error("Bad tape.");
+    return { id, currency };
+  })
+  .handler(async ({ data }) => {
+    const key = `${data.id}|${data.currency}`;
+    const hit = printCache.get(key);
+    if (hit && Date.now() - hit.at < hit.ttl) return { prints: hit.value, ok: true as const };
+    try {
+      const prints = await pullPrints(data.id, data.currency);
+      printCache.set(key, { at: Date.now(), ttl: PRINT_MS, value: prints });
+      return { prints, ok: true as const };
+    } catch {
+      if (hit) return { prints: hit.value, ok: true as const };
+      return { prints: [] as LivePrint[], ok: false as const };
+    }
+  });
+
+export const tokenSparks = createServerFn({ method: "POST" })
+  .validator((input: { ids?: string[] }) => {
+    const ids = Array.isArray(input?.ids) ? input.ids : [];
+    const clean = [...new Set(ids.map((id) => cleanId(String(id))).filter(Boolean))].slice(0, 6);
+    return { ids: clean };
+  })
+  .handler(async ({ data }) => {
+    const sparks: { id: string; prices: number[] }[] = [];
+    let limited = false;
+    for (const id of data.ids) {
+      const hit = sparkCache.get(id);
+      if (hit && Date.now() - hit.at < hit.ttl) {
+        sparks.push({ id, prices: hit.value });
+        continue;
+      }
+      try {
+        const prices = await pullSpark(id);
+        sparkCache.set(id, { at: Date.now(), ttl: SPARK_MS, value: prices });
+        sparks.push({ id, prices });
+      } catch (error) {
+        if (isLimited(error)) {
+          limited = true;
+          break;
+        }
+        sparkCache.set(id, { at: Date.now(), ttl: SPARK_ERR_MS, value: [] });
+        sparks.push({ id, prices: [] });
+      }
+    }
+    return { sparks, limited };
+  });
+
+async function pullChart(id: string, range: ChartRange, interval: ChartInterval) {
+  const cb = interval === "1m" ? 90 : 240;
+  const url = `https://api.xrpl.to/v1/ohlc/${encodeURIComponent(id)}?range=${range}&interval=${interval}&vs_currency=USD&cb=${cb}`;
+  return parseOhlc(await getJson(url));
+}
+
+function parseOhlc(json: Record<string, unknown>) {
+  const rows = Array.isArray(json.ohlc) ? json.ohlc : [];
+  const candles: LiveCandle[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 5) continue;
+    const t = num(row[0]);
+    const o = num(row[1]);
+    const h = num(row[2]);
+    const l = num(row[3]);
+    const c = num(row[4]);
+    if (!(t > 0) || !(o > 0) || !(h > 0) || !(l > 0) || !(c > 0) || h < l) continue;
+    candles.push({ t, o, h, l, c });
+  }
+  candles.sort((a, b) => a.t - b.t);
+  return candles.slice(-300);
+}
+
+async function pullPrints(id: string, currency: string) {
+  const url = `https://api.xrpl.to/v1/history?md5=${encodeURIComponent(id)}&limit=24&type=trades&pair_type=xrp`;
+  const json = await getJson(url);
+  const rows = Array.isArray(json.data) ? json.data : [];
+  const prints: LivePrint[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const raw = row as Record<string, unknown>;
+    const paid = leg(raw.paid);
+    const got = leg(raw.got);
+    if (!paid || !got) continue;
+    const paidXrp = paid.currency === "XRP";
+    const gotXrp = got.currency === "XRP";
+    if (paidXrp === gotXrp) continue;
+    const token = paidXrp ? got : paid;
+    if (currency && token.currency.toUpperCase() !== currency) continue;
+    const side = paidXrp ? "buy" : "sell";
+    const xrp = paidXrp ? paid.value : got.value;
+    const tokenAmt = token.value;
+    if (!(xrp >= 0) || !(tokenAmt > 0)) continue;
+    const hash = typeof raw.hash === "string" && /^[A-Fa-f0-9]{64}$/.test(raw.hash) ? raw.hash.toUpperCase() : "";
+    const taker = typeof raw.taker === "string" ? raw.taker : "";
+    const who = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(taker) ? taker : "";
+    const ts = num(raw.time);
+    if (!(ts > 0)) continue;
+    const quoted = num(raw.price);
+    prints.push({
+      id: hash || `${ts}-${prints.length}`,
+      side,
+      xrp,
+      tokenAmt,
+      priceXrp: quoted > 0 ? quoted : xrp / tokenAmt,
+      ts,
+      who,
+      hash,
+      amm: raw.isAMM === true,
+    });
+  }
+  prints.sort((a, b) => b.ts - a.ts);
+  const seen = new Set<string>();
+  return prints.filter((row) => {
+    if (seen.has(row.id)) return false;
+    seen.add(row.id);
+    return true;
+  }).slice(0, 20);
+}
+
+async function pullSpark(id: string) {
+  const url = `https://api.xrpl.to/v1/sparkline/${encodeURIComponent(id)}?period=24h&vs_currency=USD&lightweight=true&max_points=24`;
+  const json = await getJson(url);
+  const data = json.data && typeof json.data === "object" ? (json.data as { prices?: unknown }) : {};
+  const prices = Array.isArray(data.prices) ? data.prices.map(num).filter((n) => n > 0) : [];
+  return prices.slice(-24);
+}
+
+async function getJson(url: string) {
+  const wait = Math.max(0, nextAt - Date.now());
+  nextAt = Math.max(Date.now(), nextAt) + 140;
+  if (wait) await sleep(wait);
+  const res = await fetch(url, {
+    headers: { accept: "application/json", "user-agent": "XRPLJungleDex/1.0" },
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (res.status === 429) {
+    const error = new Error("429");
+    throw error;
+  }
+  if (!res.ok) throw new Error(String(res.status));
+  return (await res.json()) as Record<string, unknown>;
+}
+
+function leg(value: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as { currency?: unknown; issuer?: unknown; value?: unknown };
+  const currency = typeof raw.currency === "string" ? raw.currency : "";
+  if (!currency) return null;
+  const amount = num(raw.value);
+  if (!Number.isFinite(amount)) return null;
+  return { currency, value: amount };
+}
+
+function num(value: unknown) {
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(n) ? n : 0;
+}
+
+function isLimited(error: unknown) {
+  return error instanceof Error && error.message === "429";
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+type ChartHit = { candles: LiveCandle[]; at: number; error?: boolean };
+type PrintHit = { prints: LivePrint[]; at: number; error?: boolean };
+type TapeState = {
+  version: number;
+  charts: Record<string, ChartHit>;
+  prints: Record<string, PrintHit>;
+  sparks: Record<string, number[]>;
+};
+
+const serverState: TapeState = { version: 0, charts: {}, prints: {}, sparks: {} };
+let state = serverState;
+const listeners = new Set<() => void>();
+const sparkFresh = new Map<string, number>();
+
+function emit(next: TapeState) {
+  state = next;
+  for (const listener of listeners) listener();
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function useTape() {
+  return useSyncExternalStore(subscribe, () => state, () => serverState);
+}
+
+export function useLiveChart(id: string, range: ChartRange, interval: ChartInterval) {
+  const key = id ? `${id}|${range}|${interval}` : "";
+  const snap = useTape();
+  useEffect(() => {
+    if (!key) return;
+    let dead = false;
+    const load = () => {
+      const hit = state.charts[key];
+      const stale = interval === "1m" ? 18_000 : 35_000;
+      if (hit && !hit.error && Date.now() - hit.at < stale) return;
+      void tokenChart({ data: { id, range, interval } })
+        .then((res) => {
+          if (dead) return;
+          emit({
+            ...state,
+            version: state.version + 1,
+            charts: { ...state.charts, [key]: { candles: res.candles, at: Date.now(), error: !res.ok && res.candles.length === 0 } },
+          });
+        })
+        .catch(() => {
+          if (dead || state.charts[key]) return;
+          emit({
+            ...state,
+            version: state.version + 1,
+            charts: { ...state.charts, [key]: { candles: [], at: Date.now(), error: true } },
+          });
+        });
+    };
+    load();
+    const timer = window.setInterval(load, interval === "1m" ? 20_000 : 40_000);
+    return () => {
+      dead = true;
+      window.clearInterval(timer);
+    };
+  }, [key, id, range, interval]);
+  return key ? snap.charts[key] : undefined;
+}
+
+export function useLivePrints(id: string, currency: string) {
+  const key = id ? `${id}|${currency}` : "";
+  const snap = useTape();
+  useEffect(() => {
+    if (!key) return;
+    let dead = false;
+    const load = () => {
+      const hit = state.prints[key];
+      if (hit && !hit.error && Date.now() - hit.at < 18_000) return;
+      void tokenPrints({ data: { id, currency } })
+        .then((res) => {
+          if (dead) return;
+          emit({
+            ...state,
+            version: state.version + 1,
+            prints: { ...state.prints, [key]: { prints: res.prints, at: Date.now(), error: !res.ok && res.prints.length === 0 } },
+          });
+        })
+        .catch(() => {
+          if (dead || state.prints[key]) return;
+          emit({
+            ...state,
+            version: state.version + 1,
+            prints: { ...state.prints, [key]: { prints: [], at: Date.now(), error: true } },
+          });
+        });
+    };
+    load();
+    const timer = window.setInterval(load, 20_000);
+    return () => {
+      dead = true;
+      window.clearInterval(timer);
+    };
+  }, [key, id, currency]);
+  return key ? snap.prints[key] : undefined;
+}
+
+export function useSpark(symbol: string) {
+  return useTape().sparks[symbol];
+}
+
+let sparked = false;
+
+export function bootSparks() {
+  if (sparked || typeof window === "undefined") return;
+  sparked = true;
+  let running = false;
+  const started = Date.now();
+  const run = async () => {
+    if (running) return;
+    if (marketStore.getSnap().quotedAt === 0 && Date.now() - started < 12_000) return;
+    running = true;
+    try {
+      const tokens = allTokens().filter((token) => token.live && chartId(token));
+      const due = tokens
+        .filter((token) => Date.now() - (sparkFresh.get(chartId(token)) ?? 0) > SPARK_MS)
+        .sort((a, b) => {
+          if (a.symbol === "BLUE") return -1;
+          if (b.symbol === "BLUE") return 1;
+          return b.volume24hUsd - a.volume24hUsd;
+        });
+      for (let i = 0; i < due.length; i += 6) {
+        const slice = due.slice(i, i + 6).map((token) => ({ token, id: chartId(token) }));
+        const ids = slice.map((row) => row.id);
+        try {
+          const res = await tokenSparks({ data: { ids } });
+          const sparks = { ...state.sparks };
+          let changed = false;
+          for (const row of res.sparks) {
+            const retryIn = row.prices.length > 1 ? SPARK_MS : SPARK_ERR_MS;
+            sparkFresh.set(row.id, Date.now() - (SPARK_MS - retryIn));
+            const hit = slice.find((item) => item.id === row.id);
+            if (!hit || row.prices.length < 2) continue;
+            sparks[hit.token.symbol] = row.prices;
+            changed = true;
+          }
+          if (changed) emit({ ...state, sparks, version: state.version + 1 });
+          if (res.limited) break;
+        } catch {
+          break;
+        }
+      }
+    } finally {
+      running = false;
+    }
+  };
+  window.setTimeout(() => void run(), 2_000);
+  window.setInterval(() => void run(), 20_000);
+}
+</code></pre>
+</section>
+<section data-file="src/lib/profiles.ts">
+<h2>src/lib/profiles.ts</h2>
+<pre><code>import { createServerFn } from "@tanstack/react-start";
+import { allTokens, applyTokenProfiles, type TokenLink } from "@/lib/market";
+
+export type TokenProfile = {
+  currency: string;
+  issuer: string;
+  name: string;
+  desc: string;
+  icon: string;
+  banner: string;
+  links: TokenLink[];
+  verified?: boolean;
+};
+
+const CACHE_MS = 20_000;
+const cache = new Map<string, { at: number; profile: TokenProfile }>();
+
+export const tokenProfiles = createServerFn({ method: "POST" })
+  .validator((input: { pairs?: { currency?: string; issuer?: string }[] }) => {
+    const pairs = Array.isArray(input?.pairs) ? input.pairs : [];
+    const clean = pairs
+      .slice(0, 24)
+      .map((pair) => ({
+        currency: (pair?.currency ?? "").trim().toUpperCase(),
+        issuer: (pair?.issuer ?? "").trim(),
+      }))
+      .filter(
+        (pair) =>
+          (/^[A-Z0-9]{3}$/.test(pair.currency) || /^[A-F0-9]{40}$/.test(pair.currency)) &&
+          /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(pair.issuer),
+      );
+    return { pairs: clean };
+  })
+  .handler(async ({ data }): Promise<{ profiles: TokenProfile[] }> => {
+    const profiles: TokenProfile[] = [];
+    const pending: { currency: string; issuer: string }[] = [];
+    for (const pair of data.pairs) {
+      const hit = cache.get(`${pair.currency}:${pair.issuer}`);
+      if (hit && Date.now() - hit.at < CACHE_MS) profiles.push(hit.profile);
+      else pending.push(pair);
+    }
+    const fresh = await mapPool(pending, 3, pullProfile);
+    for (const profile of fresh) {
+      if (!profile) continue;
+      cache.set(`${profile.currency}:${profile.issuer}`, { at: Date.now(), profile });
+      profiles.push(profile);
+    }
+    return { profiles };
+  });
+
+let booted = false;
+
+export function bootProfiles() {
+  if (booted || typeof window === "undefined") return;
+  booted = true;
+  const run = () => {
+    void refreshProfiles();
+  };
+  window.setTimeout(run, 1500);
+  window.setInterval(run, 12_000);
+}
+
+let refreshing = false;
+
+async function refreshProfiles() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const due = allTokens()
+      .filter((token) => token.live && token.currency && token.issuer && (!token.profileAt || Date.now() - token.profileAt > CACHE_MS))
+      .sort((a, b) => {
+        const aMissing = a.icon ? 1 : 0;
+        const bMissing = b.icon ? 1 : 0;
+        if (aMissing !== bMissing) return aMissing - bMissing;
+        return (a.profileAt ?? 0) - (b.profileAt ?? 0);
+      })
+      .slice(0, 12);
+    if (!due.length) return;
+    const pairs = due.map((token) => ({ currency: token.currency ?? "", issuer: token.issuer }));
+    try {
+      const result = await tokenProfiles({ data: { pairs } });
+      applyTokenProfiles(result.profiles);
+    } catch {
+      /* the next pass retries whatever is still stale */
+    }
+  } finally {
+    refreshing = false;
+  }
+}
+
+async function pullProfile(pair: { currency: string; issuer: string }): Promise<TokenProfile | null> {
+  const empty: TokenProfile = {
+    currency: pair.currency,
+    issuer: pair.issuer,
+    name: "",
+    desc: "",
+    icon: "",
+    banner: "",
+    links: [],
+  };
+  try {
+    const card = await readXrpl(pair);
+    const needFallback = !card || !card.desc;
+    const [meta, toml] = needFallback ? await Promise.all([readMeta(pair), readToml(pair)]) : [null, null];
+    if (!card && !meta && !toml) return null;
+    const token = meta?.token ?? {};
+    const name = clip(card?.name, 64) || clip(toml?.name, 64) || clip(token.name, 64);
+    const desc = clip(card?.desc, 600) || clip(toml?.desc, 600) || clip(token.desc, 600);
+    const icon = "";
+    const banner = httpsOnly(toml?.banner) || bannerFrom(token.urls);
+    const links = card?.links.length ? card.links : toml?.links.length ? toml.links : linksOf(token.urls);
+    if (!name && !desc && !icon && !banner && !links.length && !card && !meta) return empty;
+    return {
+      currency: pair.currency,
+      issuer: pair.issuer,
+      name,
+      desc,
+      icon,
+      banner,
+      links,
+      verified: card ? card.verified : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readXrpl(pair: { currency: string; issuer: string }) {
+  const id = `${pair.issuer}_${pair.currency}`;
+  const res = await fetch(`https://api.xrpl.to/v1/token/${encodeURIComponent(id)}?desc=yes&skip_metrics=true`, {
+    headers: { accept: "application/json", "user-agent": "XRPLJungleDex/1.0" },
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (!res.ok) return null;
+  const json = (await res.json()) as { token?: Record<string, unknown> };
+  const token = json.token;
+  if (!token) return null;
+  const name = clip(token.name, 64);
+  const desc = clip(token.description, 600);
+  const links: TokenLink[] = [];
+  const domain = typeof token.domain === "string" ? token.domain.trim().replace(/^https?:\/\//, "") : "";
+  const site = domain && domain.includes(".") ? httpsOnly(`https://${domain}`) : "";
+  if (site) links.push({ url: site, type: "website", title: "Website" });
+  const twitter = typeof (token.social as { twitter?: unknown } | undefined)?.twitter === "string"
+    ? (token.social as { twitter: string }).twitter.trim().replace(/^@/, "")
+    : "";
+  if (/^[A-Za-z0-9_]{1,15}$/.test(twitter)) links.push({ url: `https://x.com/${twitter}`, type: "twitter", title: "X" });
+  const paper = httpsOnly(token.whitepaper);
+  if (paper) links.push({ url: paper, type: "whitepaper", title: "Whitepaper" });
+  const verified = token.verified === 1 || token.verified === true;
+  return { name, desc, icon: "", links, verified };
+}
+
+async function readMeta(pair: { currency: string; issuer: string }) {
+  const res = await fetch(`https://s1.xrplmeta.org/token/${encodeURIComponent(pair.currency)}:${pair.issuer}`, {
+    headers: { accept: "application/json", "user-agent": "XRPLJungleDex/1.0" },
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (res.status === 404) return { token: {} as Record<string, unknown>, issuerIcon: "" };
+  if (!res.ok) return null;
+  const json = (await res.json()) as { meta?: { token?: Record<string, unknown>; issuer?: Record<string, unknown> } };
+  return { token: json.meta?.token ?? {}, issuerIcon: typeof json.meta?.issuer?.icon === "string" ? json.meta.issuer.icon : "" };
+}
+
+async function readToml(pair: { currency: string; issuer: string }): Promise<TomlToken | null> {
+  const domain = await issuerDomain(pair.issuer);
+  const host = safeHost(domain);
+  if (!host) return null;
+  const text = await fetchToml(host);
+  if (!text) return null;
+  return parseToml(text).find((row) => sameCurrency(row.currency, pair.currency) && (!row.issuer || row.issuer === pair.issuer)) ?? null;
+}
+
+async function issuerDomain(account: string) {
+  for (const host of ["https://xrplcluster.com", "https://s1.ripple.com:51234"]) {
+    try {
+      const res = await fetch(host, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ method: "account_info", params: [{ account, ledger_index: "validated" }] }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!res.ok) continue;
+      const json = (await res.json()) as { result?: { account_data?: { Domain?: string } } };
+      const hex = json.result?.account_data?.Domain ?? "";
+      if (!hex) return "";
+      return hexToText(hex);
+    } catch {
+      /* try the next node */
+    }
+  }
+  return "";
+}
+
+async function fetchToml(host: string) {
+  const paths = [`https://${host}/.well-known/xrp-ledger.toml`, `https://${host}/xrp-ledger.toml`];
+  for (const url of paths) {
+    try {
+      const res = await fetch(url, {
+        headers: { accept: "text/plain, text/toml, */*", "user-agent": "XRPLJungleDex/1.0" },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!res.ok) continue;
+      const text = await res.text();
+      if (text.includes("[[TOKENS]]") || text.includes("[[ISSUERS]]")) return text.slice(0, 200_000);
+    } catch {
+      /* the next path, or XRPL Meta, still covers the logo */
+    }
+  }
+  return "";
+}
+
+type TomlToken = { currency: string; issuer: string; name: string; desc: string; icon: string; banner: string; links: TokenLink[] };
+
+function parseToml(text: string): TomlToken[] {
+  return text.split(/\[\[TOKENS\]\]/i).slice(1).map((block) => {
+    const body = block.split(/\n\s*\[\[/)[0] ?? block;
+    const fields = readFields(body);
+    const site = httpsOnly(fields.weblink || fields.website);
+    return {
+      currency: unquote(fields.currency).toUpperCase(),

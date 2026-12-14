@@ -10,7 +10,9 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as CafeImgRouteImport } from './routes/cafe-img'
 import { Route as LeaderboardRouteImport } from './routes/leaderboard'
+import { Route as NftsRouteImport } from './routes/nfts'
 import { Route as PortfolioRouteImport } from './routes/portfolio'
 import { Route as WhitepaperRouteImport } from './routes/whitepaper'
 import { Route as TokenSymbolRouteImport } from './routes/token.$symbol'
@@ -22,9 +24,19 @@ const IndexRoute = IndexRouteImport.update({
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const CafeImgRoute = CafeImgRouteImport.update({
+  id: '/cafe-img',
+  path: '/cafe-img',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const LeaderboardRoute = LeaderboardRouteImport.update({
   id: '/leaderboard',
   path: '/leaderboard',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const NftsRoute = NftsRouteImport.update({
+  id: '/nfts',
+  path: '/nfts',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PortfolioRoute = PortfolioRouteImport.update({
@@ -55,7 +67,9 @@ const IconIssuerCurrencyRoute = IconIssuerCurrencyRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/cafe-img': typeof CafeImgRoute
   '/leaderboard': typeof LeaderboardRoute
+  '/nfts': typeof NftsRoute
   '/portfolio': typeof PortfolioRoute
   '/whitepaper': typeof WhitepaperRoute
   '/token/$symbol': typeof TokenSymbolRoute
@@ -64,7 +78,9 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/cafe-img': typeof CafeImgRoute
   '/leaderboard': typeof LeaderboardRoute
+  '/nfts': typeof NftsRoute
   '/portfolio': typeof PortfolioRoute
   '/whitepaper': typeof WhitepaperRoute
   '/token/$symbol': typeof TokenSymbolRoute
@@ -74,7 +90,9 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/cafe-img': typeof CafeImgRoute
   '/leaderboard': typeof LeaderboardRoute
+  '/nfts': typeof NftsRoute
   '/portfolio': typeof PortfolioRoute
   '/whitepaper': typeof WhitepaperRoute
   '/token/$symbol': typeof TokenSymbolRoute
@@ -85,7 +103,9 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/cafe-img'
     | '/leaderboard'
+    | '/nfts'
     | '/portfolio'
     | '/whitepaper'
     | '/token/$symbol'
@@ -94,7 +114,9 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/cafe-img'
     | '/leaderboard'
+    | '/nfts'
     | '/portfolio'
     | '/whitepaper'
     | '/token/$symbol'
@@ -103,7 +125,9 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/'
+    | '/cafe-img'
     | '/leaderboard'
+    | '/nfts'
     | '/portfolio'
     | '/whitepaper'
     | '/token/$symbol'
@@ -113,7 +137,9 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  CafeImgRoute: typeof CafeImgRoute
   LeaderboardRoute: typeof LeaderboardRoute
+  NftsRoute: typeof NftsRoute
   PortfolioRoute: typeof PortfolioRoute
   WhitepaperRoute: typeof WhitepaperRoute
   TokenSymbolRoute: typeof TokenSymbolRoute
@@ -130,11 +156,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/cafe-img': {
+      id: '/cafe-img'
+      path: '/cafe-img'
+      fullPath: '/cafe-img'
+      preLoaderRoute: typeof CafeImgRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/leaderboard': {
       id: '/leaderboard'
       path: '/leaderboard'
       fullPath: '/leaderboard'
       preLoaderRoute: typeof LeaderboardRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/nfts': {
+      id: '/nfts'
+      path: '/nfts'
+      fullPath: '/nfts'
+      preLoaderRoute: typeof NftsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/portfolio': {
@@ -177,7 +217,9 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  CafeImgRoute: CafeImgRoute,
   LeaderboardRoute: LeaderboardRoute,
+  NftsRoute: NftsRoute,
   PortfolioRoute: PortfolioRoute,
   WhitepaperRoute: WhitepaperRoute,
   TokenSymbolRoute: TokenSymbolRoute,

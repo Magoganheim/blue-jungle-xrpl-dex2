@@ -1,0 +1,1000 @@
+      );
+      const second = await callTool(
+        "google_drive_search",
+        { q: "remint" },
+        {
+          connectorType: ConnectorType.GoogleDrive,
+          token: fakeJwt({ sub: "memo-user-2", iat: 1001, exp: 2001 }),
+        },
+      );
+      assert.equal(first.ok, false);
+      assert.deepEqual(second, first);
+      assert.equal(calls(), 1);
+
+      const other = await callTool(
+        "google_drive_search",
+        { q: "remint" },
+        {
+          connectorType: ConnectorType.GoogleDrive,
+          token: fakeJwt({ sub: "memo-user-3", iat: 1000, exp: 2000 }),
+        },
+      );
+      assert.equal(other.ok, false);
+      assert.equal(calls(), 2);
+    });
+  });
+
+  it("sweeps expired entries on write so unique keys do not accumulate", async () => {
+    await withStubbedGate(500, { ok: false, errorMessage: "boom" }, async () => {
+      mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+      try {
+        const sizeBefore = failureMemoSize();
+        const options = {
+          connectorType: ConnectorType.GoogleDrive,
+          token: fakeJwt({ sub: "memo-user-5", iat: 1000, exp: 2000 }),
+        };
+        await callTool("google_drive_search", { q: "sweep-a" }, options);
+        await callTool("google_drive_search", { q: "sweep-b" }, options);
+        assert.equal(failureMemoSize(), sizeBefore + 2);
+
+        mock.timers.setTime(1_000_000 + 5_001);
+        await callTool("google_drive_search", { q: "sweep-c" }, options);
+        assert.equal(
+          failureMemoSize(),
+          sizeBefore + 1,
+          "expired sweep-a/sweep-b entries must be removed on the sweep-c write",
+        );
+      } finally {
+        mock.timers.reset();
+      }
+    });
+  });
+
+  it("never memoizes login-required 401s", async () => {
+    process.env.GROK_PROJECT_ID = "proj-1";
+    try {
+      await withStubbedGate(401, { errorMessage: "login required" }, async (calls) => {
+        const options = {
+          connectorType: ConnectorType.GoogleDrive,
+          token: fakeJwt({ sub: "memo-user-4", iat: 1000, exp: 2000 }),
+        };
+        const first = await callTool("google_drive_search", { q: "auth" }, options);
+        const second = await callTool("google_drive_search", { q: "auth" }, options);
+        assert.equal(first.ok, false);
+        assert.equal(first.loginRequired, true);
+        assert.equal(second.loginRequired, true);
+        assert.equal(calls(), 2);
+      });
+    } finally {
+      delete process.env.GROK_PROJECT_ID;
+    }
+  });
+});
+
+describe("callTool in the workspace preview vs deployed", () => {
+  const options = { connectorType: ConnectorType.GoogleDrive };
+  const savedEnvToken = process.env.GROK_CONNECTOR_ACCESS_TOKEN;
+
+  beforeEach(() => {
+    delete process.env.GROK_CONNECTOR_ACCESS_TOKEN;
+    delete process.env.GROK_PROJECT_ID;
+  });
+  afterEach(() => {
+    if (savedEnvToken === undefined) {
+      delete process.env.GROK_CONNECTOR_ACCESS_TOKEN;
+    } else {
+      process.env.GROK_CONNECTOR_ACCESS_TOKEN = savedEnvToken;
+    }
+    delete process.env.GROK_PROJECT_ID;
+  });
+
+  it("returns pending (no loginRequired) when the preview has no token yet", async () => {
+    const result = await callTool("google_drive_search", {}, options);
+    assert.equal(result.ok, false);
+    assert.equal(result.pending, true);
+    assert.equal(result.loginRequired, undefined);
+    assert.match(result.errorMessage ?? "", /^connector_token_pending/);
+  });
+
+  it("returns a plain error (no sign-in CTA) when a deployed app has no token", async () => {
+    process.env.GROK_PROJECT_ID = "proj-1";
+    const result = await callTool("google_drive_search", {}, options);
+    assert.equal(result.ok, false);
+    assert.equal(result.loginRequired, undefined);
+    assert.equal(result.loginUrl, undefined);
+    assert.equal(result.pending, undefined);
+    assert.match(result.errorMessage ?? "", /^missing_connector_token/);
+  });
+
+  it("treats a gate 401 in the preview as pending and parks the rejected token", async () => {
+    await withStubbedGate(401, { errorMessage: "login required" }, async (calls) => {
+      process.env.GROK_CONNECTOR_ACCESS_TOKEN = fakeJwt({ sub: "p", iat: 1, exp: 2 });
+      assert.equal(isConnectorTokenReady(), true);
+
+      const result = await callTool("google_drive_search", {}, options);
+      assert.equal(result.pending, true);
+      assert.equal(result.loginRequired, undefined);
+      assert.match(result.errorMessage ?? "", /^connector_token_pending/);
+      assert.equal(calls(), 1);
+      assert.equal(isConnectorTokenReady(), false);
+
+      process.env.GROK_CONNECTOR_ACCESS_TOKEN = fakeJwt({ sub: "p", iat: 3, exp: 4 });
+      assert.equal(isConnectorTokenReady(), true);
+    });
+  });
+
+  it("keeps loginRequired for a gate 401 on a deployed app", async () => {
+    process.env.GROK_PROJECT_ID = "proj-1";
+    await withStubbedGate(401, { errorMessage: "login required" }, async () => {
+      const result = await callTool("google_drive_search", {}, {
+        ...options,
+        token: fakeJwt({ sub: "d", iat: 1, exp: 2 }),
+      });
+      assert.equal(result.loginRequired, true);
+      assert.equal(result.pending, undefined);
+    });
+  });
+});
+
+describe("callTool", () => {
+  it("resolves ok:false for non-serializable args instead of rejecting", async () => {
+    process.env.GROK_CONNECTORS_URL = "https://connectors.invalid.example";
+    try {
+      const circular: Record<string, unknown> = {};
+      circular.self = circular;
+      const result = await callTool(
+        "google_drive_search",
+        circular as ToolArgs,
+        {
+          connectorType: ConnectorType.GoogleDrive,
+          token: "opaque-token",
+        },
+      );
+      assert.equal(result.ok, false);
+      assert.match(result.errorMessage ?? "", /circular/i);
+    } finally {
+      delete process.env.GROK_CONNECTORS_URL;
+    }
+  });
+});
+
+describe("isLoginRequired", () => {
+  it("is true only for login-required failures", () => {
+    assert.equal(
+      isLoginRequired({ ok: false, data: null, loginRequired: true }),
+      true,
+    );
+    assert.equal(isLoginRequired({ ok: false, data: null }), false);
+    assert.equal(
+      isLoginRequired({ ok: false, data: null, errorMessage: "access_denied" }),
+      false,
+    );
+    assert.equal(
+      isLoginRequired({
+        ok: true,
+        data: {},
+        loginRequired: true,
+      } as CallToolResult),
+      false,
+    );
+  });
+});
+
+describe("redirectToLoginIfRequired", () => {
+  it("no-ops when login is not required", () => {
+    let target = "";
+    const did = withWindow(
+      {
+        location: {
+          assign: (u) => {
+            target = u;
+          },
+          href: "https://my-app.grok.me/current",
+        },
+      },
+      () =>
+        redirectToLoginIfRequired({
+          ok: false,
+          data: null,
+          errorMessage: "tool error",
+        }),
+    );
+    assert.equal(did, false);
+    assert.equal(target, "");
+  });
+
+  it("navigates to the server-built loginUrl in the browser", () => {
+    let target = "";
+    const did = withWindow(
+      {
+        location: {
+          assign: (u) => {
+            target = u;
+          },
+          href: "https://my-app.grok.me/current",
+        },
+      },
+      () =>
+        redirectToLoginIfRequired({
+          ok: false,
+          data: null,
+          loginRequired: true,
+          loginUrl: "https://gate.grok.me/__gate/signin?return_to=x",
+        }),
+    );
+    assert.equal(did, true);
+    assert.equal(target, "https://gate.grok.me/__gate/signin?return_to=x");
+  });
+
+  it("opens a new tab instead of navigating when framed", () => {
+    let assigned = "";
+    let opened = "";
+    const openedTab: { opener?: unknown } = { opener: "parent" };
+    const did = withWindow(
+      {
+        self: "frame",
+        top: "host",
+        open: (url) => {
+          opened = url;
+          return openedTab;
+        },
+        location: {
+          assign: (u) => {
+            assigned = u;
+          },
+          href: "https://my-app.grok.me/current",
+        },
+      },
+      () =>
+        redirectToLoginIfRequired({
+          ok: false,
+          data: null,
+          loginRequired: true,
+          loginUrl: "https://gate.grok.me/__gate/signin?return_to=x",
+        }),
+    );
+    assert.equal(did, true);
+    assert.equal(opened, "https://gate.grok.me/__gate/signin?return_to=x");
+    assert.equal(openedTab.opener, null);
+    assert.equal(assigned, "");
+  });
+
+  it("falls back to navigation when framed and the popup is blocked", () => {
+    let assigned = "";
+    const did = withWindow(
+      {
+        self: "frame",
+        top: "host",
+        open: () => null,
+        location: {
+          assign: (u) => {
+            assigned = u;
+          },
+          href: "https://my-app.grok.me/current",
+        },
+      },
+      () =>
+        redirectToLoginIfRequired({
+          ok: false,
+          data: null,
+          loginRequired: true,
+          loginUrl: "https://gate.grok.me/__gate/signin?return_to=x",
+        }),
+    );
+    assert.equal(did, true);
+    assert.equal(assigned, "https://gate.grok.me/__gate/signin?return_to=x");
+  });
+
+  it("returns false when the result has no loginUrl", () => {
+    let target = "";
+    const did = withWindow(
+      {
+        location: {
+          assign: (u) => {
+            target = u;
+          },
+          href: "https://my-app.grok.me/current",
+        },
+      },
+      () =>
+        redirectToLoginIfRequired({ ok: false, data: null, loginRequired: true }),
+    );
+    assert.equal(did, false);
+    assert.equal(target, "");
+  });
+
+  it("returns false on the server (no window)", () => {
+    const did = redirectToLoginIfRequired({
+      ok: false,
+      data: null,
+      loginRequired: true,
+      loginUrl: "https://gate.grok.me/__gate/signin?return_to=x",
+    });
+    assert.equal(did, false);
+  });
+});
+
+describe("GoogleCalendarTools", () => {
+  it("does not expose a list_events name", () => {
+    assert.equal(GoogleCalendarTools.search, "google_calendar_search");
+    assert.equal(GoogleCalendarTools.listCalendars, "google_calendar_list_calendars");
+    const toolNames: readonly string[] = Object.values(GoogleCalendarTools);
+    assert.equal(toolNames.includes("google_calendar_list_events"), false);
+  });
+});
+
+describe("classifyCallToolError", () => {
+  it("returns null for successful results", () => {
+    assert.equal(classifyCallToolError({ ok: true, data: {} }), null);
+  });
+
+  it("classifies a pending preview token as pending before any other kind", () => {
+    const state = classifyCallToolError({
+      ok: false,
+      data: null,
+      pending: true,
+      errorMessage: "connector_token_pending: the preview has not received the connector token yet",
+    });
+    assert.equal(state?.kind, "pending");
+    assert.match(state?.message ?? "", /Connecting/);
+    assert.match(state?.detail ?? "", /connector_token_pending/);
+  });
+
+  it("classifies a deployed missing token as error, not a login CTA", () => {
+    const state = classifyCallToolError({
+      ok: false,
+      data: null,
+      errorMessage: "missing_connector_token: open this app through the edge gate",
+    });
+    assert.equal(state?.kind, "error");
+    assert.match(state?.detail ?? "", /missing_connector_token/);
+  });
+
+  it("classifies gate loginRequired without a missing-token message as login", () => {
+    const state = classifyCallToolError({
+      ok: false,
+      data: null,
+      loginRequired: true,
+      errorMessage: "login required",
+    });
+    assert.equal(state?.kind, "login");
+    assert.equal(state?.detail, "login required");
+  });
+
+  it("classifies not_connected and failed_precondition", () => {
+    assert.equal(
+      classifyCallToolError({
+        ok: false,
+        data: null,
+        errorMessage: "connector_not_connected: Notion",
+      })?.kind,
+      "not_connected",
+    );
+    assert.equal(
+      classifyCallToolError({
+        ok: false,
+        data: null,
+        errorMessage: "FAILED_PRECONDITION: no connector",
+      })?.kind,
+      "not_connected",
+    );
+  });
+
+  it("classifies scope_denied without claiming a missing grant", () => {
+    const state = classifyCallToolError({
+      ok: false,
+      data: null,
+      errorMessage: "scope_denied: tool notion-list-recent-pages not in grant scopes",
+    });
+    assert.equal(state?.kind, "scope_denied");
+    assert.match(state?.message ?? "", /tool outside its grant/);
+    assert.match(state?.detail ?? "", /notion-list-recent-pages/);
+  });
+
+  it("classifies access_denied", () => {
+    assert.equal(
+      classifyCallToolError({
+        ok: false,
+        data: null,
+        errorMessage: "access_denied",
+      })?.kind,
+      "access_denied",
+    );
+  });
+
+  it("falls back to a generic error with the raw message", () => {
+    const state = classifyCallToolError({
+      ok: false,
+      data: null,
+      errorMessage: "boom",
+    });
+    assert.equal(state?.kind, "error");
+    assert.equal(state?.message, "boom");
+    const empty = classifyCallToolError({ ok: false, data: null });
+    assert.equal(empty?.kind, "error");
+    assert.equal(empty?.message, "Something went wrong. Try again.");
+    assert.equal(empty?.detail, undefined);
+  });
+});
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/client.server.ts">
+<h2>src/lib/app-data/client.server.ts</h2>
+<pre><code>import { createHash } from "node:crypto";
+import { getRequest } from "@tanstack/react-start/server";
+import {
+  assertSameSiteRequest,
+  CrossSiteRequestError,
+} from "../auth/isolation.server.ts";
+import { env, isWorkspacePreview } from "../env.server.ts";
+import { assertAppDataServerOnly } from "./server-only.ts";
+import {
+  CONNECTOR_TOKEN_HEADER,
+  CONNECTOR_TOKEN_PENDING_CODE,
+  ConnectorType,
+  type CallToolOptions,
+  type CallToolResult,
+  type ToolArgs,
+} from "./types.ts";
+
+assertAppDataServerOnly("app-data/client.server");
+
+export const CONNECTORS_HOST_STAGING = "connectors.app-builder-testing.com";
+export const CONNECTORS_HOST_PROD = "connectors.grok.me";
+
+function isLoopbackHost(host: string): boolean {
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+type InboundContext = {
+  token: string | null;
+  publicHost: string | null;
+  connectorsBase: string | null;
+};
+
+function connectorsBaseFor(publicHost: string | null): string | null {
+  const explicit = env("GROK_CONNECTORS_URL");
+  if (explicit) return explicit.replace(/\/+$/, "");
+
+  const host = publicHost?.toLowerCase();
+  if (!host || isLoopbackHost(host)) return null;
+  if (
+    host === "app-builder-testing.com" ||
+    host.endsWith(".app-builder-testing.com")
+  ) {
+    return `https://${CONNECTORS_HOST_STAGING}`;
+  }
+  if (host === "grok.me" || host.endsWith(".grok.me")) {
+    return `https://${CONNECTORS_HOST_PROD}`;
+  }
+  return null;
+}
+
+function tryGetRequest(): Request | null {
+  try {
+    return getRequest() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function inboundContext(): InboundContext {
+  const req = tryGetRequest();
+  const xf = req?.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const publicHost =
+    (xf || req?.headers.get("host") || "").split(":")[0]?.trim() || null;
+  const headerToken = req?.headers.get(CONNECTOR_TOKEN_HEADER)?.trim() || null;
+  const envToken =
+    process.env.NODE_ENV === "production"
+      ? null
+      : (env("GROK_CONNECTOR_ACCESS_TOKEN") ?? null);
+  return {
+    token: headerToken ?? envToken,
+    publicHost,
+    connectorsBase: connectorsBaseFor(publicHost),
+  };
+}
+
+export function resolveGateAppDataBase(): string | null {
+  return inboundContext().connectorsBase;
+}
+
+export function getConnectorAccessToken(): string | null {
+  return inboundContext().token;
+}
+
+export { isWorkspacePreview } from "../env.server.ts";
+
+// Digest of the last preview token the gate answered 401 for. The readiness
+// probe reports "not ready" while that exact token is still the one on the
+// request, so the client waits for the preview panel to push a fresh token
+// instead of re-calling the gate with a token already known to be rejected.
+let rejectedTokenDigest: string | null = null;
+
+function tokenDigest(token: string): string {
+  return createHash("sha256").update(token).digest("base64url");
+}
+
+function noteTokenRejected(token: string): void {
+  rejectedTokenDigest = tokenDigest(token);
+}
+
+function noteTokenAccepted(token: string): void {
+  if (rejectedTokenDigest === tokenDigest(token)) rejectedTokenDigest = null;
+}
+
+/**
+ * True when the inbound request carries a connector token the gate has not
+ * rejected. This is what the preview readiness probe reports; it never calls
+ * the gate.
+ */
+export function isConnectorTokenReady(): boolean {
+  const token = inboundContext().token;
+  return token !== null && tokenDigest(token) !== rejectedTokenDigest;
+}
+
+type GateJson = {
+  ok?: boolean;
+  data?: unknown;
+  errorMessage?: string;
+  loginUrl?: string;
+};
+
+async function gatePost(
+  ctx: InboundContext,
+  body: Record<string, unknown>,
+  token: string,
+): Promise<{ status: number; json: GateJson }> {
+  const base = ctx.connectorsBase;
+  if (!base) {
+    throw new Error(
+      "cannot resolve gate host (missing x-forwarded-host/host on the server request); " +
+        "open the app through the gated public URL so the gate can proxy and inject credentials",
+    );
+  }
+
+  if (!/^https?:\/\//i.test(base)) {
+    throw new Error(
+      `gate base must be absolute http(s) URL (got ${base}); refusing relative fetch`,
+    );
+  }
+
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json",
+    authorization: `Bearer ${token}`,
+  };
+  if (ctx.publicHost) {
+    headers["x-forwarded-host"] = ctx.publicHost;
+  }
+
+  const res = await fetch(`${base}/call-tool`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    redirect: "manual",
+  });
+
+  let json: GateJson = {};
+  const text = await res.text();
+  if (text) {
+    try {
+      json = JSON.parse(text) as GateJson;
+    } catch {
+      json = {
+        ok: false,
+        errorMessage: `gate non-JSON response (HTTP ${res.status}): ${text.slice(0, 200)}`,
+      };
+    }
+  }
+
+  return { status: res.status, json };
+}
+
+function gateSigninUrl(ctx: InboundContext): string | undefined {
+  const base = ctx.connectorsBase;
+  if (!base) return undefined;
+  try {
+    const connectorsHost = new URL(base).host.toLowerCase();
+    const gateHost = connectorsHost.replace(/^connectors\./, "gate.");
+    if (gateHost === connectorsHost) return undefined;
+    const publicHost = ctx.publicHost?.toLowerCase();
+    const gated =
+      publicHost && !isLoopbackHost(publicHost)
+        ? `https://${publicHost}`
+        : undefined;
+    const signin = `https://${gateHost}/__gate/signin`;
+    return gated
+      ? `${signin}?return_to=${encodeURIComponent(gated)}`
+      : signin;
+  } catch {
+    return undefined;
+  }
+}
+
+const PENDING_TOKEN_MISSING =
+  "the preview has not received the connector token yet; it arrives once " +
+  "the connector grant is approved";
+const PENDING_TOKEN_REJECTED =
+  "the gate rejected the current preview token; the preview panel pushes a " +
+  "fresh one on its own schedule";
+
+function pendingTokenResult(reason: string): CallToolResult {
+  return {
+    ok: false,
+    data: null,
+    pending: true,
+    errorMessage: `${CONNECTOR_TOKEN_PENDING_CODE}: ${reason}`,
+  };
+}
+
+// Deployed apps only reach here when the request bypassed the gate (the gate
+// injects the token on every proxied request), so a sign-in redirect cannot
+// fix it: no loginRequired / loginUrl.
+function missingAuthResult(): CallToolResult {
+  if (isWorkspacePreview()) return pendingTokenResult(PENDING_TOKEN_MISSING);
+  return {
+    ok: false,
+    data: null,
+    errorMessage:
+      "missing_connector_token: open this app through the edge gate " +
+      "(the server must receive x-connector-access-token on the inbound request)",
+  };
+}
+
+function unauthorizedResult(
+  ctx: InboundContext,
+  json: GateJson,
+  token: string,
+): CallToolResult {
+  if (isWorkspacePreview()) {
+    noteTokenRejected(token);
+    return pendingTokenResult(PENDING_TOKEN_REJECTED);
+  }
+  const loginUrl =
+    gateSigninUrl(ctx) ??
+    (typeof json.loginUrl === "string" && json.loginUrl
+      ? json.loginUrl
+      : undefined);
+  return {
+    ok: false,
+    data: null,
+    loginRequired: true,
+    errorMessage: json.errorMessage ?? "login required",
+    ...(loginUrl ? { loginUrl } : {}),
+  };
+}
+
+function crossSiteBlockedResult(): CallToolResult | null {
+  try {
+    assertSameSiteRequest();
+    return null;
+  } catch (e) {
+    if (e instanceof CrossSiteRequestError) {
+      return { ok: false, data: null, errorMessage: e.message };
+    }
+    return null;
+  }
+}
+
+const FAILURE_MEMO_TTL_MS = 5_000;
+const failureMemo = new Map<string, { at: number; result: CallToolResult }>();
+
+function tokenIdentityKey(token: string): string {
+  const payload = token.split(".")[1];
+  if (payload) {
+    try {
+      const claims: unknown = JSON.parse(
+        Buffer.from(payload, "base64url").toString("utf8"),
+      );
+      if (claims && typeof claims === "object" && !Array.isArray(claims)) {
+        const { sub, team_id: teamId } = claims as {
+          sub?: unknown;
+          team_id?: unknown;
+        };
+        if (typeof sub === "string" && sub) {
+          return createHash("sha256")
+            .update(
+              JSON.stringify([sub, typeof teamId === "string" ? teamId : null]),
+            )
+            .digest("base64url");
+        }
+      }
+    } catch {}
+  }
+  return createHash("sha256").update(token).digest("base64url");
+}
+
+function memoizedFailure(key: string | null): CallToolResult | null {
+  if (!key) return null;
+  const hit = failureMemo.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > FAILURE_MEMO_TTL_MS) {
+    failureMemo.delete(key);
+    return null;
+  }
+  return hit.result;
+}
+
+function memoizeFailure(
+  key: string | null,
+  result: CallToolResult,
+): CallToolResult {
+  if (!key) return result;
+  const now = Date.now();
+  for (const [staleKey, entry] of failureMemo) {
+    if (now - entry.at > FAILURE_MEMO_TTL_MS) failureMemo.delete(staleKey);
+  }
+  failureMemo.set(key, { at: now, result });
+  return result;
+}
+
+export function failureMemoSize(): number {
+  return failureMemo.size;
+}
+
+function safeMemoKey(parts: unknown[]): string | null {
+  try {
+    return JSON.stringify(parts);
+  } catch {
+    return null;
+  }
+}
+
+function nonPostBlockedResult(): CallToolResult | null {
+  const req = tryGetRequest();
+  if (!req || req.method === "POST") return null;
+  return {
+    ok: false,
+    data: null,
+    errorMessage:
+      `blocked ${req.method} inbound request: connector calls must run inside ` +
+      'a createServerFn({ method: "POST" }) handler',
+  };
+}
+
+export async function callTool(
+  toolName: string,
+  args: ToolArgs,
+  options: CallToolOptions,
+): Promise<CallToolResult> {
+  const blocked = crossSiteBlockedResult() ?? nonPostBlockedResult();
+  if (blocked) return blocked;
+
+  const ctx = inboundContext();
+  const token = options.token ?? ctx.token;
+  if (!token) {
+    return missingAuthResult();
+  }
+
+  const connectorType = options.connectorType;
+  if (!connectorType) {
+    return {
+      ok: false,
+      data: null,
+      errorMessage:
+        "connectorType is required: pass the connector type granted to this app " +
+        "(e.g. { connectorType: ConnectorType.GoogleDrive })",
+    };
+  }
+
+  const memoKey = safeMemoKey([
+    toolName,
+    args,
+    connectorType,
+    options?.connectorCatalogId ?? null,
+    tokenIdentityKey(token),
+  ]);
+  const memoized = memoizedFailure(memoKey);
+  if (memoized) {
+    return memoized;
+  }
+  const fail = (errorMessage: string): CallToolResult =>
+    memoizeFailure(memoKey, { ok: false, data: null, errorMessage });
+  if (connectorType === ConnectorType.Mcp && !options?.connectorCatalogId) {
+    return {
+      ok: false,
+      data: null,
+      errorMessage: "connectorCatalogId is required when connectorType is Mcp",
+    };
+  }
+
+  try {
+    const { status, json } = await gatePost(
+      ctx,
+      {
+        host: ctx.publicHost ?? undefined,
+        connector_type: connectorType,
+        tool_name: toolName,
+        arguments: args,
+        connector_catalog_id: options.connectorCatalogId,
+      },
+      token,
+    );
+
+    if (status === 401) {
+      return unauthorizedResult(ctx, json, token);
+    }
+    noteTokenAccepted(token);
+    if (status === 403) {
+      return fail(json.errorMessage ?? "access_denied");
+    }
+    if (json.errorMessage && json.ok === false) {
+      return fail(json.errorMessage);
+    }
+    if (status >= 400 && json.ok !== true) {
+      return fail(json.errorMessage ?? `HTTP ${status}`);
+    }
+    if (json.ok === false) {
+      return fail(json.errorMessage ?? "tool error");
+    }
+    return { ok: true, data: json.data ?? null };
+  } catch (e) {
+    return fail(e instanceof Error ? e.message : String(e));
+  }
+}
+
+export {
+  ConnectorType,
+  GoogleCalendarTools,
+  GoogleDriveTools,
+  CONNECTOR_TOKEN_HEADER,
+} from "./types.ts";
+export type {
+  CallToolResult,
+  CallToolOptions,
+  ToolArgs,
+  ConnectorTypeName,
+} from "./types.ts";
+export { isLoginRequired, redirectToLoginIfRequired } from "./login.ts";
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/errors.ts">
+<h2>src/lib/app-data/errors.ts</h2>
+<pre><code>import type { CallToolResult } from "./types.ts";
+import { isConnectorPending, isLoginRequired } from "./login.ts";
+
+export type CallToolErrorKind =
+  | "pending"
+  | "login"
+  | "not_connected"
+  | "scope_denied"
+  | "access_denied"
+  | "error";
+
+export type CallToolErrorState = {
+  kind: CallToolErrorKind;
+  message: string;
+  detail?: string;
+};
+
+type MessageRule = {
+  needles: readonly string[];
+  kind: CallToolErrorKind;
+  message: string;
+};
+
+const MESSAGE_RULES: readonly MessageRule[] = [
+  {
+    needles: ["not_connected", "failed_precondition"],
+    kind: "not_connected",
+    message: "Connect this connector in Grok to load your data.",
+  },
+  {
+    needles: ["scope_denied"],
+    kind: "scope_denied",
+    message: "This view isn't available — the app requested a tool outside its grant.",
+  },
+  {
+    needles: ["access_denied"],
+    kind: "access_denied",
+    message: "You don't have access to this data.",
+  },
+];
+
+function matchMessageRule(raw: string): MessageRule | undefined {
+  return MESSAGE_RULES.find((rule) =>
+    rule.needles.some((needle) => raw.includes(needle)),
+  );
+}
+
+export function classifyCallToolError(
+  result: CallToolResult,
+): CallToolErrorState | null {
+  if (result.ok) return null;
+  const detail = result.errorMessage || undefined;
+  const raw = (result.errorMessage ?? "").toLowerCase();
+  if (isConnectorPending(result)) {
+    return { kind: "pending", message: "Connecting to your data…", detail };
+  }
+  if (raw.includes("missing_connector_token")) {
+    return {
+      kind: "error",
+      message: "Open this app from Grok to load your data.",
+      detail,
+    };
+  }
+  if (isLoginRequired(result)) {
+    return {
+      kind: "login",
+      message: "Continue with Grok to load your data.",
+      detail,
+    };
+  }
+  const rule = matchMessageRule(raw);
+  if (rule) return { kind: rule.kind, message: rule.message, detail };
+  return {
+    kind: "error",
+    message: detail ?? "Something went wrong. Try again.",
+    detail,
+  };
+}
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/index.ts">
+<h2>src/lib/app-data/index.ts</h2>
+<pre><code>export {
+  CONNECTOR_TOKEN_HEADER,
+  ConnectorType,
+  GoogleCalendarTools,
+  GoogleDriveTools,
+} from "./types.ts";
+export type {
+  CallToolOptions,
+  CallToolResult,
+  ConnectorTypeName,
+  ToolArgs,
+} from "./types.ts";
+export {
+  isConnectorPending,
+  isLoginRequired,
+  redirectToLoginIfRequired,
+} from "./login.ts";
+export { classifyCallToolError } from "./errors.ts";
+export type { CallToolErrorKind, CallToolErrorState } from "./errors.ts";
+export { useRefetchWhenConnectorReady } from "./use-connector-readiness.ts";
+export type { ConnectorWaitStatus } from "./use-connector-readiness.ts";
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/login.ts">
+<h2>src/lib/app-data/login.ts</h2>
+<pre><code>import type { CallToolResult } from "./types.ts";
+
+export function isLoginRequired(result: CallToolResult): boolean {
+  return result.ok === false && result.loginRequired === true;
+}
+
+export function isConnectorPending(result: CallToolResult): boolean {
+  return result.ok === false && result.pending === true;
+}
+
+export function isFramed(): boolean {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export function redirectToLoginIfRequired(result: CallToolResult): boolean {
+  if (!isLoginRequired(result)) return false;
+  const url = result.loginUrl;
+  if (!url) return false;
+  if (typeof window === "undefined") return false;
+  if (isFramed()) {
+    const opened = window.open(url, "_blank");
+    if (opened) {
+      opened.opener = null;
+      return true;
+    }
+  }
+  window.location.assign(url);
+  return true;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/readiness-schedule.test.ts">
+<h2>src/lib/app-data/readiness-schedule.test.ts</h2>
+<pre><code>import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {

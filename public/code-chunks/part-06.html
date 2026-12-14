@@ -1,0 +1,1000 @@
+    <section className="border-t border-line pt-2">
+      <div className="flex gap-1 overflow-x-auto border-b border-line">
+        {(
+          [
+            ["trades", "Trades"],
+            ["holders", "Holders"],
+            ["feed", "Feed"],
+            ["about", "About"],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setTab(id)}
+            className={cn("h-11 shrink-0 px-3 text-sm font-semibold", tab === id ? "border-b-2 border-azure text-ink" : "text-mist")}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {tab === "trades" &&
+        (liveId ? (
+          <div>
+            <p className="pt-3 text-xs text-mist">Recent buys and sells against XRP. A taker who paid XRP bought.</p>
+            <ul className="divide-y divide-line">
+              {!liveTape && <li className="py-6 text-sm text-mist">Pulling recent buys and sells…</li>}
+              {liveTape && liveTape.prints.length === 0 && (
+                <li className="py-6 text-sm text-mist">{liveTape.error ? "The tape didn't load. It will retry." : "No recent XRP trades yet."}</li>
+              )}
+              {liveTape?.prints.map((t) => (
+                <li key={t.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-3 text-sm">
+                  <span className={cn("w-10 font-semibold capitalize", t.side === "buy" ? "text-up" : "text-down")}>{t.side}</span>
+                  <span className="num">{formatAmt(t.tokenAmt)}</span>
+                  <span className="num text-mist">{formatXrp(t.xrp)} XRP</span>
+                  <span className="num text-xs text-faint">{t.who ? shortAddr(t.who) : "—"}</span>
+                  {t.hash ? (
+                    <a
+                      href={`https://livenet.xrpl.org/transactions/${t.hash}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-xs font-semibold text-azure"
+                    >
+                      tx
+                    </a>
+                  ) : null}
+                  <span className="ml-auto text-xs text-faint">
+                    <Ago ts={t.ts} />
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : (
+          <ul className="divide-y divide-line">
+            {tape.length === 0 && <li className="py-6 text-sm text-mist">No prints yet.</li>}
+            {tape.map((t) => (
+              <li key={t.id} className="flex items-center gap-3 py-3 text-sm">
+                <span className={cn("w-10 font-semibold capitalize", t.side === "buy" ? "text-azure" : "text-down")}>{t.side}</span>
+                <span className="num">{formatAmt(t.tokenAmt)}</span>
+                <span className="num text-mist">{formatXrp(t.xrp)} XRP</span>
+                <span className="ml-auto text-xs text-faint">
+                  <Ago ts={t.ts} />
+                </span>
+              </li>
+            ))}
+          </ul>
+        ))}
+      {tab === "holders" && (
+        <p className="py-6 text-sm text-mist">
+          {holders > 0 ? `${holders.toLocaleString("en-US")} holders on this token.` : "Holder count updates with the live market."}
+        </p>
+      )}
+      {tab === "feed" && <FeedList posts={postsFor({ symbol })} empty="No posts on this token yet." />}
+      {tab === "about" && (
+        <div className="py-4 text-sm leading-relaxed">
+          <p>{meta?.about || about}</p>
+          {meta?.links && meta.links.length > 0 && (
+            <ul className="mt-3 flex flex-wrap gap-2">
+              {meta.links.map((link) => (
+                <li key={link.url}>
+                  <a
+                    href={link.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-9 items-center rounded-full border border-line px-3 text-xs font-semibold text-azure"
+                  >
+                    {link.title || link.type}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl bg-canvas px-3 py-3">
+            <div>
+              <p className="text-xs text-mist">Issuer {verified ? "· verified" : ""}</p>
+              <p className="num text-xs">{issuer}</p>
+            </div>
+            <button
+              type="button"
+              className="grid size-11 place-items-center rounded-full hover:bg-paper"
+              aria-label="Copy issuer"
+              onClick={() => {
+                void navigator.clipboard.writeText(issuer);
+                toast.success("Issuer copied");
+              }}
+            >
+              <Copy className="size-4" />
+            </button>
+          </div>
+          <p className="mt-3 text-xs text-mist">
+            Logo, name, and description refresh from the token file the issuer published. First Ledger writes that same file when a creator saves their token page.
+          </p>
+        </div>
+      )}
+    </section>
+  );
+}
+</code></pre>
+</section>
+<section data-file="src/components/dex/wallet-assets.tsx">
+<h2>src/components/dex/wallet-assets.tsx</h2>
+<pre><code>import { Link } from "@tanstack/react-router";
+import { TokenMark } from "@/components/dex/bits";
+import { useDesk } from "@/lib/desk";
+import { formatAmt, formatUsd, formatXrp, shortAddr } from "@/lib/format";
+import { currencyLabel, type WalletLine } from "@/lib/ledger";
+import { allTokens, useMarket } from "@/lib/market";
+import { useWalletAssets } from "@/lib/wallet-assets";
+
+export function WalletAssetList({ onNavigate }: { onNavigate?: () => void }) {
+  const assets = useWalletAssets();
+  const blur = useDesk((s) => s.blur);
+  const snap = useMarket();
+  if (!assets.address) return <p className="text-sm text-mist">Connect a wallet to see what it holds.</p>;
+  if (assets.loading && assets.at === 0) return <p className="text-sm text-mist">Reading the wallet…</p>;
+
+  const rows = assets.lines
+    .map((line) => decorate(line, snap.quotes, snap.xrpUsd))
+    .sort((a, b) => Number(b.listed) - Number(a.listed) || b.valueUsd - a.valueUsd);
+  const tokenUsd = rows.reduce((sum, row) => sum + row.valueUsd, 0);
+  const tokenXrp = rows.reduce((sum, row) => sum + row.valueXrp, 0);
+
+  return (
+    <div>
+      <div className="grid grid-cols-3 gap-2 text-sm">
+        <Cell label="Spendable" value={blur ? "••••" : `${formatXrp(assets.xrp, 4)} XRP`} />
+        <Cell label="Reserved" value={blur ? "••••" : `${formatXrp(assets.reserve, 2)} XRP`} />
+        <Cell label="Total" value={blur ? "••••" : `${formatXrp(assets.total, 4)} XRP`} />
+      </div>
+      {rows.length === 0 ? (
+        <p className="mt-3 text-sm text-mist">No project tokens in this wallet yet. A buy opens the trust line.</p>
+      ) : (
+        <>
+          <p className="mt-3 text-sm">
+            <span className="text-mist">Tokens </span>
+            <span className="num font-semibold">{blur ? "••••" : formatUsd(tokenUsd)}</span>
+            <span className="num text-mist"> · {blur ? "••••" : `${formatXrp(tokenXrp, 4)} XRP`}</span>
+          </p>
+          <ul className="mt-1 divide-y divide-line border-t border-line">
+            {rows.map((row) => {
+              const body = (
+                <>
+                  <TokenMark symbol={row.symbol} />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2">
+                      <span className="truncate font-semibold">{row.symbol}</span>
+                      {row.listed ? <span className="text-2xs font-medium tracking-brand text-azure">HELD</span> : null}
+                    </span>
+                    <span className="num block truncate text-xs text-mist">
+                      {blur ? "••••" : formatAmt(row.balance)}
+                      <span className="text-faint"> · {shortAddr(row.issuer)}</span>
+                    </span>
+                  </span>
+                  <span className="text-right">
+                    <span className="num block text-sm font-semibold">{blur ? "••••" : row.valueUsd > 0 ? formatUsd(row.valueUsd) : "—"}</span>
+                    <span className="num block text-xs text-mist">{blur ? "••••" : row.valueXrp > 0 ? `${formatXrp(row.valueXrp, 4)} XRP` : "—"}</span>
+                  </span>
+                </>
+              );
+            return (
+              <li key={`${row.currency}:${row.issuer}`}>
+                {row.symbolPath ? (
+                  <Link to="/token/$symbol" params={{ symbol: row.symbolPath }} onClick={onNavigate} className="flex items-center gap-3 py-3">
+                    {body}
+                  </Link>
+                ) : (
+                  <div className="flex items-center gap-3 py-3">{body}</div>
+                )}
+              </li>
+            );
+          })}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+function decorate(line: WalletLine, quotes: Record<string, { priceUsd: number }>, xrpUsd: number) {
+  const known = allTokens().find((token) => token.currency?.toUpperCase() === line.currency && token.issuer === line.issuer);
+  const quoted = known ? (quotes[known.symbol]?.priceUsd ?? 0) : 0;
+  const priceUsd = quoted > 0 ? quoted : (known?.priceUsd ?? 0);
+  const valueUsd = priceUsd > 0 ? line.balance * priceUsd : 0;
+  const valueXrp = valueUsd > 0 && xrpUsd > 0 ? valueUsd / xrpUsd : 0;
+  return {
+    currency: line.currency,
+    issuer: line.issuer,
+    balance: line.balance,
+    symbol: known?.symbol ?? currencyLabel(line.currency),
+    symbolPath: known?.symbol,
+    listed: Boolean(known),
+    valueUsd,
+    valueXrp,
+  };
+}
+
+function Cell({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="border border-line bg-canvas px-2 py-2">
+      <p className="text-2xs text-faint">{label}</p>
+      <p className="num mt-0.5 text-xs font-semibold">{value}</p>
+    </div>
+  );
+}
+</code></pre>
+</section>
+<section data-file="src/components/dex/wallet-qr.tsx">
+<h2>src/components/dex/wallet-qr.tsx</h2>
+<pre><code>import { useEffect, useState } from "react";
+import { toast } from "sonner";
+import { openWcQr, readJoeySession, type WcKind } from "@/lib/joey-wc";
+import { openXamanConnect, pollXamanConnect } from "@/lib/qr-connect";
+import { connectCrossmark, connectGem, connectJoey, type WalletKind, type WalletSession } from "@/lib/wallets";
+import { Button } from "@/components/ui/button";
+
+const WALLETS: { id: WalletKind; name: string; note: string; href: string; desktopOnly?: boolean }[] = [
+  { id: "xaman", name: "Xaman", note: "QR sign-in", href: "https://xaman.app" },
+  { id: "wc", name: "WalletConnect", note: "Any WC wallet", href: "https://walletconnect.com" },
+  { id: "joey", name: "Joey", note: "QR or extension", href: "https://joeywallet.xyz" },
+  { id: "katz", name: "Katz", note: "QR sign-in", href: "https://katzwallet.com" },
+  { id: "gem", name: "GemWallet", note: "Desktop extension", href: "https://gemwallet.app", desktopOnly: true },
+  { id: "crossmark", name: "Crossmark", note: "Desktop extension", href: "https://crossmark.io", desktopOnly: true },
+];
+
+const WC_COPY: Record<WcKind, string> = {
+  joey: "Scan the QR code with your Joey Wallet.",
+  katz: "Scan the QR code with your Katz Wallet.",
+  wc: "Scan the QR code in an app that uses WalletConnect.",
+};
+
+async function qrPng(text: string) {
+  const QR = await import("qrcode");
+  const toDataURL = QR.toDataURL ?? QR.default?.toDataURL;
+  if (!toDataURL) throw new Error("QR encoder missing");
+  return toDataURL(text, {
+    margin: 1,
+    width: 220,
+    errorCorrectionLevel: "M",
+    color: { dark: "#061018", light: "#ffffff" },
+  });
+}
+
+function phoneSized() {
+  return typeof window !== "undefined" && window.matchMedia("(max-width: 1023px)").matches;
+}
+
+export function ConnectPanel({
+  onLinked,
+}: {
+  onLinked: (provider: WalletKind, address: string, session?: WalletSession) => void;
+}) {
+  const [pick, setPick] = useState<WalletKind | "">("");
+
+  function choose(id: WalletKind) {
+    const wallet = WALLETS.find((row) => row.id === id);
+    if (wallet?.desktopOnly && phoneSized()) {
+      toast.error("GemWallet and Crossmark are desktop extensions. On a phone, use Xaman, Joey, Katz, or WalletConnect.");
+      return;
+    }
+    setPick(id);
+  }
+
+  if (pick === "xaman") return <XamanConnect onBack={() => setPick("")} onLinked={onLinked} />;
+  if (pick === "joey" || pick === "katz" || pick === "wc") {
+    return <WcConnect kind={pick} onBack={() => setPick("")} onLinked={onLinked} />;
+  }
+  if (pick === "gem" || pick === "crossmark") {
+    return <ExtensionConnect id={pick} onBack={() => setPick("")} onLinked={onLinked} />;
+  }
+
+  return (
+    <div className="mt-4">
+      <div className="grid grid-cols-2 gap-2">
+        {WALLETS.map((wallet) => (
+          <button
+            key={wallet.id}
+            type="button"
+            onClick={() => choose(wallet.id)}
+            className={`flex h-[4.75rem] flex-col items-center justify-center gap-1 border border-line bg-paper px-2 text-center hover:border-azure ${wallet.desktopOnly ? "max-lg:opacity-40" : ""}`}
+          >
+            <span className="text-sm font-semibold">{wallet.name}</span>
+            <span className="text-2xs text-mist">{wallet.note}</span>
+          </button>
+        ))}
+      </div>
+      <p className="mt-3 text-center text-xs leading-relaxed text-faint lg:hidden">
+        GemWallet and Crossmark are desktop extensions.
+      </p>
+      <p className="mt-2 text-center text-xs text-faint">
+        {WALLETS.map((wallet, i) => (
+          <span key={wallet.id}>
+            {i > 0 ? " · " : ""}
+            <a href={wallet.href} target="_blank" rel="noreferrer" className="hover:text-ink">
+              {wallet.name}
+            </a>
+          </span>
+        ))}
+      </p>
+    </div>
+  );
+}
+
+function XamanConnect({
+  onBack,
+  onLinked,
+}: {
+  onBack: () => void;
+  onLinked: (provider: WalletKind, address: string, session?: WalletSession) => void;
+}) {
+  const [image, setImage] = useState("");
+  const [signUrl, setSignUrl] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let on = true;
+    let timer = 0;
+    let wake: (() => void) | null = null;
+    async function start() {
+      const session = await openXamanConnect({ data: {} });
+      if (!on) return;
+      const url = `https://xumm.app/sign/${session.uuid}`;
+      setSignUrl(url);
+      const png = await qrPng(url);
+      if (on) setImage(png);
+      const take = (row: { address: string; userToken: string; appId: string; rejected: boolean }) => {
+        if (!on) return;
+        if (row.address) {
+          on = false;
+          window.clearInterval(timer);
+          onLinked("xaman", row.address, { userToken: row.userToken, appId: row.appId });
+          return;
+        }
+        if (row.rejected && on) setError("Xaman declined the sign-in.");
+      };
+      const fail = (error: unknown) => {
+        if (!on) return;
+        const message = error instanceof Error ? error.message : "";
+        if (message) setError(message);
+      };
+      timer = window.setInterval(() => {
+        void pollXamanConnect({ data: session }).then(take).catch(fail);
+      }, 2000);
+      wake = () => {
+        if (document.visibilityState !== "visible") return;
+        void pollXamanConnect({ data: session }).then(take).catch(fail);
+      };
+      document.addEventListener("visibilitychange", wake);
+    }
+    void start().catch((error: unknown) => {
+      if (on) setError(error instanceof Error ? error.message : "Xaman sign-in did not open.");
+    });
+    return () => {
+      on = false;
+      window.clearInterval(timer);
+      if (wake) document.removeEventListener("visibilitychange", wake);
+    };
+  }, [onLinked]);
+
+  return (
+    <div className="mt-4">
+      <button type="button" onClick={onBack} className="text-xs text-mist hover:text-ink">
+        Back
+      </button>
+      <h3 className="mt-2 text-center text-lg font-semibold">Connect with Xaman</h3>
+      <div className="mx-auto mt-3 grid w-fit place-items-center bg-white p-3">
+        {image ? (
+          <img src={image} width={220} height={220} alt="Xaman connect QR code" />
+        ) : (
+          <div className="grid h-52 w-52 place-items-center text-sm text-mist">{error ? "QR unavailable" : "Preparing QR…"}</div>
+        )}
+      </div>
+      <p className="mt-3 text-center text-xs leading-relaxed text-mist">
+        Scan the QR code with your Xaman Wallet or click on the link to proceed.{" "}
+        <span className="text-ink">Warning, closing the window interrupts the connection process.</span>
+      </p>
+      {signUrl ? (
+        <a href={signUrl} target="_blank" rel="noreferrer" className="mt-3 flex h-12 items-center justify-center bg-azure text-sm font-semibold text-ink">
+          Open Xaman
+        </a>
+      ) : null}
+      <a href="https://xaman.app" target="_blank" rel="noreferrer" className="mt-2 block text-center text-xs text-azure">
+        Xaman App
+      </a>
+      {error ? <p className="mt-2 text-center text-xs text-down">{error}</p> : null}
+    </div>
+  );
+}
+
+function WcConnect({
+  kind,
+  onBack,
+  onLinked,
+}: {
+  kind: WcKind;
+  onBack: () => void;
+  onLinked: (provider: WalletKind, address: string, session?: WalletSession) => void;
+}) {
+  const [image, setImage] = useState("");
+  const [uri, setUri] = useState("");
+  const [deeplink, setDeeplink] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const title = kind === "joey" ? "Joey" : kind === "katz" ? "Katz" : "WalletConnect";
+
+  useEffect(() => {
+    let on = true;
+    const finish = (linked: { address: string; topic: string }) => {
+      if (!on) return;
+      on = false;
+      onLinked(kind, linked.address, { topic: linked.topic });
+    };
+    const wake = () => {
+      if (document.visibilityState !== "visible") return;
+      void readJoeySession().then((row) => {
+        if (row) finish(row);
+      });
+    };
+    document.addEventListener("visibilitychange", wake);
+    void openWcQr(kind)
+      .then(async (row) => {
+        if (!on) return;
+        if (row.uri) {
+          setUri(row.uri);
+          setDeeplink(row.deeplink);
+          const png = await qrPng(row.uri);
+          if (on) setImage(png);
+        }
+        finish(await row.done);
+      })
+      .catch((error: unknown) => {
+        if (on) setError(error instanceof Error ? error.message : `${title} QR did not start.`);
+      });
+    return () => {
+      on = false;
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, [attempt, kind, onLinked, title]);
+
+  async function useExtension() {
+    setBusy(true);
+    try {
+      const address = await connectJoey();
+      onLinked("joey", address);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Joey did not connect.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(uri);
+      toast.success("Link copied.");
+    } catch {
+      toast.error("Could not copy the link.");
+    }
+  }
+
+  return (
+    <div className="mt-4">
+      <button type="button" onClick={onBack} className="text-xs text-mist hover:text-ink">
+        Back
+      </button>
+      <h3 className="mt-2 text-center text-lg font-semibold">Connect with {title}</h3>
+      <div className="mx-auto mt-3 grid w-fit place-items-center bg-white p-3">
+        {image ? (
+          <img src={image} width={220} height={220} alt={`${title} WalletConnect QR code`} />
+        ) : (
+          <div className="grid h-52 w-52 place-items-center px-4 text-center text-sm text-mist">
+            {error ? "QR unavailable" : "Preparing QR…"}
+          </div>
+        )}
+      </div>
+      <p className="mt-3 text-center text-xs leading-relaxed text-mist">{WC_COPY[kind]}</p>
+      <p className="mt-1 text-center text-xs leading-relaxed text-faint">
+        Connecting does not move funds. Every later trade still needs your approval.
+      </p>
+      {deeplink ? (
+        <a
+          href={deeplink}
+          target={deeplink.startsWith("https://") ? "_blank" : undefined}
+          rel="noreferrer"
+          className="mt-3 flex h-12 items-center justify-center bg-azure text-sm font-semibold text-ink"
+        >
+          Open {title}
+        </a>
+      ) : null}
+      {kind === "wc" && uri ? (
+        <Button className="mt-3 w-full" variant="outline" onClick={() => void copyLink()}>
+          Copy link
+        </Button>
+      ) : null}
+      {error ? <p className="mt-2 text-center text-xs text-down">{error}</p> : null}
+      {error ? (
+        <Button className="mt-3 w-full" variant="outline" onClick={() => { setError(""); setImage(""); setAttempt((n) => n + 1); }}>
+          Retry
+        </Button>
+      ) : null}
+      {kind === "joey" ? (
+        <Button className="mt-3 w-full" variant="outline" disabled={busy} onClick={() => void useExtension()}>
+          {busy ? "Waiting for the extension…" : "Use the Joey extension"}
+        </Button>
+      ) : null}
+      {kind !== "wc" ? (
+        <a
+          href={kind === "joey" ? "https://joeywallet.xyz/" : "https://katzwallet.com"}
+          target="_blank"
+          rel="noreferrer"
+          className="mt-2 block text-center text-xs text-azure"
+        >
+          Download {title}
+        </a>
+      ) : null}
+    </div>
+  );
+}
+
+function ExtensionConnect({
+  id,
+  onBack,
+  onLinked,
+}: {
+  id: "gem" | "crossmark";
+  onBack: () => void;
+  onLinked: (provider: WalletKind, address: string, session?: WalletSession) => void;
+}) {
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const name = id === "gem" ? "GemWallet" : "Crossmark";
+  const href = id === "gem" ? "https://gemwallet.app" : "https://crossmark.io";
+
+  async function go() {
+    setBusy(true);
+    setError("");
+    try {
+      const address = id === "gem" ? await connectGem() : await connectCrossmark();
+      onLinked(id, address);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : `${name} did not connect.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mt-4">
+      <button type="button" onClick={onBack} className="text-xs text-mist hover:text-ink">
+        Back
+      </button>
+      <h3 className="mt-2 text-center text-lg font-semibold">Connect with {name}</h3>
+      <p className="mt-4 text-center text-sm leading-relaxed text-mist">
+        Please ensure that the {name} extension window is closed at the time of connection.
+      </p>
+      <p className="mt-2 text-center text-sm leading-relaxed text-mist">
+        If not, close the extension window and click the "Retry" button.
+      </p>
+      <Button className="mt-4 w-full" disabled={busy} onClick={() => void go()}>
+        {busy ? "Waiting for the extension…" : error ? "Retry" : "Connect"}
+      </Button>
+      {error ? <p className="mt-2 text-center text-xs text-down">{error}</p> : null}
+      <a href={href} target="_blank" rel="noreferrer" className="mt-3 block text-center text-xs text-azure">
+        Download {name}
+      </a>
+    </div>
+  );
+}
+</code></pre>
+</section>
+<section data-file="src/components/dex/whitepaper.tsx">
+<h2>src/components/dex/whitepaper.tsx</h2>
+<pre><code>import type { ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
+
+const STAGE_ONE = [
+  "Trade any mainnet token from Xaman, Joey, Katz, WalletConnect, GemWallet, or Crossmark",
+  "Top trending moves across the home screen, right to left",
+  "Limit orders, filled from the live order book",
+  "Market orders with slippage you set, starting at 2%",
+  "Charts from 1 minute through 1 day",
+  "New launch alerts. Nothing is bought for you",
+  "Jeet and rug detection, marked with a cobra chicken",
+  "Real-time data on every token: order book, charts, market cap, liquidity, and volume",
+  "Swap either side of a pool. The pool keeps its trading fee, and there is no desk fee",
+  "No desk fee on a buy under 5 XRP",
+  "0.18% desk fee on larger trades, capped at 4 XRP",
+  "Xaman is only asked to sign the desk's own transaction shapes",
+  "Clickjack protection, so the desk cannot be framed by another site",
+  "Live quotes and logos from the xrpl.to API",
+  "Published on the open web, including bluejungledex.com",
+];
+
+const STAGE_TWO: { text: string; live: boolean }[] = [
+  { text: "Base penetration testing", live: true },
+  { text: "Bot swarm test", live: false },
+];
+
+const STAGE_THREE: { text: string; live: boolean }[] = [
+  { text: "Buy and sell NFTs for XRP", live: true },
+  { text: "Auction with an expiring bid or buy-now price", live: true },
+  { text: "Trade an NFT peer to peer with one address", live: true },
+  { text: "Collection price tracing", live: false },
+  { text: "Auto-buy for floor sniping", live: false },
+];
+
+export function WhitepaperPage() {
+  return (
+    <article className="mx-auto max-w-2xl px-4 py-8">
+      <p className="text-xs font-semibold tracking-brand text-azure">USER WHITEPAPER</p>
+      <h1 className="mt-2 text-3xl font-semibold tracking-tight">XRPL Jungle Dex</h1>
+      <p className="mt-2 text-sm leading-relaxed text-mist">
+        A desk for reading and trading tokens on the XRP Ledger, with your own wallet. December 2026.
+      </p>
+      <p className="mt-4 text-sm leading-relaxed">
+        This page is for people who want to know what the app does before they connect a wallet. It is not an offer of securities, not investment advice, and not a promise that any token will hold its price.
+      </p>
+      <a href="/whitepaper.pdf" download className="mt-4 inline-flex h-9 items-center border border-line px-3 text-sm font-semibold text-azure">
+        Download PDF
+      </a>
+
+      <Section title="1. What this app is">
+        <P>
+          XRPL Jungle Dex is a trading desk for tokens that live on the XRP Ledger mainnet. You use it to find a token, see what the market is doing, and, if you choose, buy or sell with a wallet you already control.
+        </P>
+        <P>
+          The app does not hold your keys and it does not hold your funds. You connect a wallet you already have: Xaman, Joey, Katz, WalletConnect, GemWallet, or Crossmark. Connecting shares the account you approve. It does not take a seed or a secret. Every later transaction still has to be approved by you, in that wallet. The site cannot move XRP or tokens on its own, and it does not receive your other accounts.
+        </P>
+        <P>
+          A Xaman sign-in is kept in a cookie the page cannot read. It is not saved with the rest of the page data. After you connect, Xaman is only asked to sign a transaction this desk built: a trade, a cancel, a trust line, the desk fee, a swap that pays you, a pool deposit, withdrawal, or vote, or an NFT offer, accept, or cancel. Anything else is refused before Xaman opens.
+        </P>
+      </Section>
+
+      <Section title="2. What you can do">
+        <H>Read the market</H>
+        <P>
+          The home screen opens on top trending. Those tokens move right to left. Each card shows the token, its price, the 24-hour change, and volume. New, majors, verified, and all are a table you can sort by 24-hour movers, by age, or by market cap. Quotes, logos, and descriptions refresh from xrpl.to. On a token page you can switch the chart between 1 minute, 15 minutes, 1 hour, 4 hours, and 1 day. The order book and a tape of recent buys and sells sit next to the quote. On a phone, the buy and sell ticket sits under the chart.
+        </P>
+        <H>Find a token</H>
+        <P>
+          Search a ticker, an issuer address, or both. The fields are labeled ticker and Issuer Address. If the token is not already on the board, the desk looks it up on the ledger.
+        </P>
+        <H>Trade</H>
+        <P>
+          A market order takes the book that is there, with a slippage you set. It starts at 2%. You can pick 0.5%, 1%, 2%, or 5%, or type your own from 0.1% to 50%. The order cancels if the price moves past that. A limit order rests until the market reaches your price. You can click a level on the order book to fill the ticket. The first time you buy a token, the wallet is also asked to open a no-ripple trust line. On Xaman, that limit is capped before the request opens. The ledger reserves about 0.2 XRP for the line. Opening it does not pay a desk fee.
+        </P>
+        <H>See what you hold</H>
+        <P>
+          With a wallet connected, the portfolio shows the XRP and tokens that account actually holds, with a dollar value and an XRP value on each line. Next to You pay, the ticket shows how much of that token the wallet already holds and what it is worth. Profit and loss is tracked after the desk fee.
+        </P>
+        <H>Watch new launches</H>
+        <P>
+          Launch watch lists only the last 24 hours. A new liquidity pool, or a new issuer address, shows up as soon as the ledger records it. You buy it yourself. Nothing is purchased automatically. Turn alerts on if you want a notice. The desk checks the issuer in the background and marks a suspicious one with a cobra chicken.
+        </P>
+        <H>Look up a pool</H>
+        <P>
+          The pools tab lists token-to-token liquidity pools. Search two tickers, or a ticker and XRP, to find a pair. From a pool you can swap one asset for the other, the same way a pool trade works on xMagnetic: you see the amount you receive, the minimum after slippage, how much comes from the pool and how much from the order book, the price impact, and the pool fee. You can also deposit both assets or one asset, withdraw LP tokens or the whole position, and vote on the pool fee. Each of those is its own wallet approval. There is no desk fee on a pool move. The pool fee stays in the pool.
+        </P>
+        <H>Trade an NFT</H>
+        <P>
+          The NFTs page reads a collection from the issuer address. You can buy an open XRP listing, list one you hold, place an expiring bid, set an expiring buy-now price, or offer an NFT to a single address. A price of 0 on a peer offer transfers it. You approve each one in your wallet. An issuer royalty, when the NFT has one, is taken by the ledger from the sale.
+        </P>
+      </Section>
+
+      <Section title="3. How a trade is approved">
+        <P>
+          You type the amount you want to pay. The screen shows what you should receive, the current ask and bid, and the desk fee. Nothing is sent until you approve it in your wallet.
+        </P>
+        <Ul>
+          <Li>Xaman on a phone receives a sign request you approve in the Xaman app. If Xaman already knows the account, it can push that request to the phone.</Li>
+          <Li>Xaman in a desktop browser uses the same sign request. You can open it from the desk. The request was rebuilt on the server. Compare the amount, the token, and the destination with the ticket.</Li>
+          <Li>Joey and Katz on a phone open from a QR code. Joey on a desktop browser can use the Joey extension.</Li>
+          <Li>WalletConnect opens a QR code for an app that supports it.</Li>
+          <Li>GemWallet and Crossmark are desktop extensions. They open their own approval screen. On a phone, use Xaman, Joey, Katz, or WalletConnect.</Li>
+        </Ul>
+        <P>
+          When the wallet can do it, the trade and the desk fee are one approval, so the fee cannot be skipped while the trade goes through. If the wallet cannot sign that combined request, it shows the trade first and the fee payment right after. You approve each one. A buy under 5 XRP has no fee payment attached.
+        </P>
+        <aside className="border border-line bg-ice px-4 py-3 text-sm leading-relaxed">
+          <p className="font-semibold">Connecting is not a blank check</p>
+          <p className="mt-1 text-mist">
+            A connection does not let this site move your funds. It does not hand over your seed, your secret numbers, or your other accounts. Every buy, sell, trust line, and fee is a separate approval in your wallet.
+          </p>
+        </aside>
+      </Section>
+
+      <Section title="4. What you pay">
+        <P>A filled trade can cost three different things. They are not the same fee.</P>
+        <H>Desk fee</H>
+        <P>
+          0.18% of the trade's XRP size, and never more than 4 XRP. A buy under 5 XRP pays no desk fee. A sell always pays the 0.18%, still capped at 4 XRP. It is a payment to the desk wallet rsrrvV8LPFsXdiJeMVK1Vbg9rTP6jjZgpB. It is shown before you sign. A limit that is only resting does not pay it until the order actually crosses. Trust lines are free of the desk fee.
+        </P>
+        <H>Network fee</H>
+        <P>The XRP Ledger charges its own tiny fee to accept a transaction, on the order of 0.000012 XRP. That fee is burned by the ledger. It does not go to the desk.</P>
+        <H>Trust-line reserve</H>
+        <P>The first time an account holds a given token, the ledger locks about 0.2 XRP as a reserve for that trust line. It is not a fee paid to the desk. It stays reserved while the line is open.</P>
+        <P>There is no charge to connect a wallet, and no charge to look at the board, the charts, or the tape.</P>
+      </Section>
+
+      <Section title="5. How to read a token">
+        <Ul>
+          <Li>Price, in dollars and in XRP.</Li>
+          <Li>Change over 1 hour, 6 hours, 12 hours, or 24 hours. The 1-hour and 24-hour figures follow xrpl.to. The 6-hour and 12-hour figures are measured on the same XRP candles.</Li>
+          <Li>Market cap, liquidity, and 24-hour trade volume, taken from xrpl.to and shown in dollars.</Li>
+          <Li>Age, counted from when the token was issued.</Li>
+          <Li>A chart, the order book, and a tape of recent buys and sells.</Li>
+          <Li>Whether your connected wallet already holds the token, what that holding is worth, and whether the trust line is open.</Li>
+        </Ul>
+        <P>A missing logo does not mean the token is unsafe, and a present logo does not mean it is safe.</P>
+      </Section>
+
+      <Section title="6. The cobra chicken mark">
+        <P>
+          Some issuer wallets have a history that looks like a rug: a token is created, buyers arrive, and the issuer pulls the liquidity. When the desk recognizes that pattern, it marks the token with a cobra chicken and the line "Jeet Detected, would you trust a cobra chicken?"
+        </P>
+        <P>
+          The mark is a warning, not a verdict. It can miss a wallet that has not shown that pattern yet. New launches are checked the same way. You can still open the token and trade it yourself.
+        </P>
+      </Section>
+
+      <Section title="7. Keeping the page honest">
+        <P>
+          Prices, market cap, liquidity, and 24-hour volume come from xrpl.to and stay on that source. The desk does not replace a published 24-hour volume with a short sample of recent ledger transactions. Logos are loaded through the desk so they still show when a third-party image host is blocked.
+        </P>
+        <P>
+          The desk refuses to be embedded in another website's frame. A lookalike page cannot sit on top of Connect or the approve buttons and click them for you.
+        </P>
+        <P>
+          You can read markets without connecting anything. A buy or sell is a real ledger transaction and only happens after you approve it in your wallet. Check that screen before you approve it. The amount, the token, and the destination of the desk fee should match what the desk just showed you. The fee address is rsrrvV8LPFsXdiJeMVK1Vbg9rTP6jjZgpB.
+        </P>
+      </Section>
+
+      <Section title="8. What this app does not do">
+        <Ul>
+          <Li>It does not custody assets. Losing the wallet's own backup means those funds are gone, and this desk cannot restore them.</Li>
+          <Li>It does not guarantee a fill, a price, or a profit.</Li>
+          <Li>It does not list only "good" tokens. Mainnet includes experiments, copies, and tokens with almost no liquidity.</Li>
+          <Li>It is not a bank, and it cannot reverse a ledger transaction after it validates.</Li>
+          <Li>The cobra chicken flag is not an audit.</Li>
+          <Li>It does not buy new launches for you.</Li>
+        </Ul>
+      </Section>
+
+      <Section title="9. Roadmap">
+        <P>Stage one is the desk you can use now. Stage two is the work still in front of that. Stage three is the NFT desk. Collection price tracing and floor sniping are not built.</P>
+        <H>Stage one. Live</H>
+        <Ul>
+          {STAGE_ONE.map((item) => (
+            <Li key={item}>
+              <Status live /> {item}
+            </Li>
+          ))}
+        </Ul>
+        <H>Stage two. In progress</H>
+        <Ul>
+          {STAGE_TWO.map((item) => (
+            <Li key={item.text}>
+              <Status live={item.live} /> {item.text}
+            </Li>
+          ))}
+        </Ul>
+        <H>Stage three. NFT marketplace</H>
+        <Ul>
+          {STAGE_THREE.map((item) => (
+            <Li key={item.text}>
+              <Status live={item.live} /> {item.text}
+            </Li>
+          ))}
+        </Ul>
+        <P>A later item is a plan, not a feature. Nothing still marked in progress is a promise of a date.</P>
+      </Section>
+
+      <Section title="10. Risks, in plain words">
+        <P>
+          Tokens on the XRP Ledger can go to zero. Liquidity can disappear between the moment you read the page and the moment your wallet asks you to sign. A name, a logo, and a ticker can be copied. The issuer address is the identity that matters. If two tokens share a ticker, compare the issuer before you buy.
+        </P>
+        <P>
+          You can lose the XRP you spend. A resting limit stays until it fills, you cancel it, or the ledger's own rules expire it. If the approval screen does not match the ticket, decline it. This page is not advice to buy, sell, or hold any token, including XRP.
+        </P>
+      </Section>
+
+      <Section title="11. A short glossary">
+        <Ul>
+          <Li>XRP. The native coin of the XRP Ledger. You spend it to buy tokens, and you receive it when you sell.</Li>
+          <Li>Token. An issued currency, identified by a currency code and an issuer address.</Li>
+          <Li>Issuer address. The account that issued the token. The ticker is only a label.</Li>
+          <Li>Trust line. Permission for your account to hold a token, with a reserve of about 0.2 XRP.</Li>
+          <Li>Order book. The live bids and asks. A market order takes from it. A limit order joins it.</Li>
+          <Li>Desk fee. 0.18% of a filled trade, capped at 4 XRP. Buys under 5 XRP pay none. Paid to the desk wallet when you approve it.</Li>
+          <Li>AMM. An automated pool that holds two assets. You can look one up, swap one side for the other, deposit, withdraw, and vote on its fee. Each move waits for your wallet.</Li>
+          <Li>Mainnet. The live XRP Ledger. A signed transaction is final once it validates.</Li>
+        </Ul>
+      </Section>
+
+      <p className="mt-8 text-sm text-mist">
+        <Link to="/" className="font-semibold text-azure">
+          Back to the board
+        </Link>
+      </p>
+    </article>
+  );
+}
+
+function Status({ live }: { live: boolean }) {
+  return <span className={live ? "font-semibold text-azure" : "font-semibold text-faint"}>{live ? "Live." : "In progress."}</span>;
+}
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="mt-8">
+      <h2 className="text-lg font-semibold">{title}</h2>
+      <div className="mt-3 space-y-3">{children}</div>
+    </section>
+  );
+}
+
+function H({ children }: { children: ReactNode }) {
+  return <h3 className="pt-1 text-sm font-semibold">{children}</h3>;
+}
+
+function P({ children }: { children: ReactNode }) {
+  return <p className="text-sm leading-relaxed text-mist">{children}</p>;
+}
+
+function Ul({ children }: { children: ReactNode }) {
+  return <ul className="list-disc space-y-2 pl-5 text-sm leading-relaxed text-mist">{children}</ul>;
+}
+
+function Li({ children }: { children: ReactNode }) {
+  return <li>{children}</li>;
+}
+</code></pre>
+</section>
+<section data-file="src/components/preview-host-bridge.tsx">
+<h2>src/components/preview-host-bridge.tsx</h2>
+<pre><code>/**
+ * Mount once in `__root.tsx` so the Grok preview chrome can drive navigation
+ * (and later receive registered routes). Noops when the app is not embedded.
+ */
+
+import { useEffect } from "react";
+import { useRouter } from "@tanstack/react-router";
+import {
+  collectRoutePathsFromTree,
+  installPreviewHostBridge,
+} from "@/lib/preview-host-bridge";
+
+export function PreviewHostBridge() {
+  const router = useRouter();
+
+  useEffect(() => {
+    return installPreviewHostBridge({
+      navigate: (path) => {
+        router.history.push(path);
+      },
+      getRoutePaths: () => collectRoutePathsFromTree(router.routeTree),
+    });
+  }, [router]);
+
+  return null;
+}
+</code></pre>
+</section>
+<section data-file="src/components/ui/button.tsx">
+<h2>src/components/ui/button.tsx</h2>
+<pre><code>import { cva, type VariantProps } from "class-variance-authority";
+import type { ButtonHTMLAttributes } from "react";
+import { cn } from "@/lib/cn";
+
+const buttonVariants = cva(
+  "inline-flex items-center justify-center gap-2 rounded-sm font-semibold transition-colors duration-150 disabled:pointer-events-none disabled:opacity-45",
+  {
+    variants: {
+      variant: {
+        primary: "bg-azure text-ink hover:bg-azure-2",
+        navy: "bg-navy text-ink hover:bg-azure-2",
+        ghost: "bg-transparent text-ink hover:bg-ice",
+        soft: "bg-ice text-azure hover:bg-azure hover:text-ink",
+        outline: "border border-line bg-paper text-ink hover:bg-canvas",
+      },
+      size: {
+        sm: "h-9 px-3 text-sm",
+        md: "h-11 px-4 text-sm",
+        lg: "h-12 px-5 text-base",
+        icon: "size-11",
+      },
+    },
+    defaultVariants: { variant: "primary", size: "md" },
+  },
+);
+
+type Props = ButtonHTMLAttributes<HTMLButtonElement> & VariantProps<typeof buttonVariants>;
+
+export function Button({ className, variant, size, type = "button", ...props }: Props) {
+  return <button type={type} className={cn(buttonVariants({ variant, size }), className)} {...props} />;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/app-data.test.ts">
+<h2>src/lib/app-data/app-data.test.ts</h2>
+<pre><code>import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import assert from "node:assert/strict";
+import {
+  callTool,
+  failureMemoSize,
+  isConnectorTokenReady,
+} from "./client.server.ts";
+import { ConnectorType, GoogleCalendarTools } from "./types.ts";
+import type { ToolArgs } from "./types.ts";
+import { isLoginRequired, redirectToLoginIfRequired } from "./login.ts";
+import { classifyCallToolError } from "./errors.ts";
+import type { CallToolResult } from "./types.ts";
+
+type WindowStub = {
+  location: { assign: (url: string) => void; href: string };
+  self?: unknown;
+  top?: unknown;
+  open?: (url: string, target: string) => unknown;
+};
+
+function withWindow<T>(stub: WindowStub, fn: () => T): T {
+  (globalThis as { window?: unknown }).window = stub;
+  try {
+    return fn();
+  } finally {
+    delete (globalThis as { window?: unknown }).window;
+  }
+}
+
+function fakeJwt(claims: Record<string, unknown>): string {
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${encode({ alg: "HS256", typ: "JWT" })}.${encode(claims)}.sig`;
+}
+
+async function withStubbedGate(
+  status: number,
+  body: Record<string, unknown>,
+  run: (calls: () => number) => Promise<void>,
+): Promise<void> {
+  process.env.GROK_CONNECTORS_URL = "https://connectors.invalid.example";
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    return new Response(JSON.stringify(body), { status });
+  }) as typeof fetch;
+  try {
+    await run(() => calls);
+  } finally {
+    globalThis.fetch = realFetch;
+    delete process.env.GROK_CONNECTORS_URL;
+  }
+}
+
+describe("callTool failure memo", () => {
+  it("replays an identical failure within the memo window without refetching", async () => {
+    await withStubbedGate(500, { ok: false, errorMessage: "boom" }, async (calls) => {
+      const options = {
+        connectorType: ConnectorType.GoogleDrive,
+        token: fakeJwt({ sub: "memo-user-1", iat: 1000, exp: 2000 }),
+      };
+      const first = await callTool("google_drive_search", { q: "memo" }, options);
+      const second = await callTool("google_drive_search", { q: "memo" }, options);
+      assert.equal(first.ok, false);
+      assert.equal(first.errorMessage, "boom");
+      assert.deepEqual(second, first);
+      assert.equal(calls(), 1);
+    });
+  });
+
+  it("keys by token identity so a reminted token shares the memo entry", async () => {
+    await withStubbedGate(500, { ok: false, errorMessage: "boom" }, async (calls) => {
+      const first = await callTool(
+        "google_drive_search",
+        { q: "remint" },
+        {
+          connectorType: ConnectorType.GoogleDrive,
+          token: fakeJwt({ sub: "memo-user-2", iat: 1000, exp: 2000 }),
+        },

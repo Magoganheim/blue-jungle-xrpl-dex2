@@ -124,12 +124,17 @@ function XamanConnect({
         }
         if (row.rejected && on) setError("Xaman declined the sign-in.");
       };
+      const fail = (error: unknown) => {
+        if (!on) return;
+        const message = error instanceof Error ? error.message : "";
+        if (message) setError(message);
+      };
       timer = window.setInterval(() => {
-        void pollXamanConnect({ data: session }).then(take).catch(() => undefined);
+        void pollXamanConnect({ data: session }).then(take).catch(fail);
       }, 2000);
       wake = () => {
         if (document.visibilityState !== "visible") return;
-        void pollXamanConnect({ data: session }).then(take).catch(() => undefined);
+        void pollXamanConnect({ data: session }).then(take).catch(fail);
       };
       document.addEventListener("visibilitychange", wake);
     }

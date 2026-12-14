@@ -1,0 +1,1000 @@
+  READINESS_PROBE_DELAYS_MS,
+  READINESS_PROBE_MAX_TOTAL_MS,
+  readinessProbeDelayMs,
+  readinessProbeExhausted,
+} from "./readiness-schedule.ts";
+
+describe("readinessProbeDelayMs", () => {
+  it("backs off through the schedule and then holds the last delay", () => {
+    const last = READINESS_PROBE_DELAYS_MS[READINESS_PROBE_DELAYS_MS.length - 1];
+    assert.deepEqual(
+      [0, 1, 2, 3, 4, 50].map(readinessProbeDelayMs),
+      [...READINESS_PROBE_DELAYS_MS, last, last],
+    );
+  });
+
+  it("clamps a negative attempt to the first delay", () => {
+    assert.equal(readinessProbeDelayMs(-3), READINESS_PROBE_DELAYS_MS[0]);
+  });
+});
+
+describe("readinessProbeExhausted", () => {
+  it("gives up only once the total wait budget has elapsed", () => {
+    assert.equal(readinessProbeExhausted(1_000, 1_000), false);
+    assert.equal(
+      readinessProbeExhausted(1_000, 1_000 + READINESS_PROBE_MAX_TOTAL_MS - 1),
+      false,
+    );
+    assert.equal(
+      readinessProbeExhausted(1_000, 1_000 + READINESS_PROBE_MAX_TOTAL_MS),
+      true,
+    );
+  });
+});
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/readiness-schedule.ts">
+<h2>src/lib/app-data/readiness-schedule.ts</h2>
+<pre><code>export const READINESS_PROBE_DELAYS_MS = [1_000, 2_000, 3_000, 5_000] as const;
+
+export const READINESS_PROBE_MAX_TOTAL_MS = 3 * 60_000;
+
+export function readinessProbeDelayMs(attempt: number): number {
+  const index = Math.min(
+    Math.max(attempt, 0),
+    READINESS_PROBE_DELAYS_MS.length - 1,
+  );
+  return READINESS_PROBE_DELAYS_MS[index];
+}
+
+export function readinessProbeExhausted(
+  startedAtMs: number,
+  nowMs: number,
+): boolean {
+  return nowMs - startedAtMs >= READINESS_PROBE_MAX_TOTAL_MS;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/readiness.ts">
+<h2>src/lib/app-data/readiness.ts</h2>
+<pre><code>import { createServerFn } from "@tanstack/react-start";
+
+export type ConnectorReadiness = { ready: boolean };
+
+export const getConnectorReadiness = createServerFn({ method: "POST" }).handler(
+  async (): Promise<ConnectorReadiness> => {
+    const { isConnectorTokenReady } = await import("./client.server.ts");
+    return { ready: isConnectorTokenReady() };
+  },
+);
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/server-only.ts">
+<h2>src/lib/app-data/server-only.ts</h2>
+<pre><code>export function assertAppDataServerOnly(
+  context = "app-data/client.server",
+): void {
+  if (typeof window !== "undefined") {
+    throw new Error(
+      `@/lib/${context} is server-only. Call connector tools from a createServerFn handler (dynamic import of @/lib/app-data/client.server), never from a React component, useEffect, or browser fetch. Types and login helpers are client-safe via @/lib/app-data.`,
+    );
+  }
+}
+
+assertAppDataServerOnly("app-data/client.server");
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/types.ts">
+<h2>src/lib/app-data/types.ts</h2>
+<pre><code>export const CONNECTOR_TOKEN_HEADER = "x-connector-access-token";
+
+export const CONNECTOR_TOKEN_PENDING_CODE = "connector_token_pending";
+
+export const CONNECTOR_TOKEN_READY_EVENT = "grok:connector-token-ready";
+
+export const ConnectorType = {
+  GoogleDrive: "GoogleDrive",
+  Gmail: "Gmail",
+  GoogleCalendar: "GoogleCalendar",
+  Outlook: "Outlook",
+  OutlookCalendar: "OutlookCalendar",
+  MicrosoftTeams: "MicrosoftTeams",
+  Mcp: "Mcp",
+} as const;
+
+export type ConnectorTypeName =
+  (typeof ConnectorType)[keyof typeof ConnectorType];
+
+export const GoogleDriveTools = {
+  search: "google_drive_search",
+  readFile: "google_drive_read_file",
+  listFolder: "google_drive_list_folder",
+  createFolder: "google_drive_create_folder",
+  trashFile: "google_drive_trash_file",
+} as const;
+
+export const GoogleCalendarTools = {
+  listCalendars: "google_calendar_list_calendars",
+  search: "google_calendar_search",
+  getEvent: "google_calendar_get_event",
+  availability: "google_calendar_availability",
+} as const;
+
+export type CallToolResult<T = unknown> = {
+  ok: boolean;
+  data: T | null;
+  errorMessage?: string;
+  loginRequired?: boolean;
+  loginUrl?: string;
+  pending?: boolean;
+};
+
+export type CallToolOptions = {
+  connectorType: ConnectorTypeName;
+  connectorCatalogId?: string;
+  token?: string | null;
+};
+
+export type ToolArgs = Record<string, unknown>;
+</code></pre>
+</section>
+<section data-file="src/lib/app-data/use-connector-readiness.ts">
+<h2>src/lib/app-data/use-connector-readiness.ts</h2>
+<pre><code>import { useEffect, useRef, useState } from "react";
+import { isFramed } from "./login.ts";
+import { getConnectorReadiness } from "./readiness.ts";
+import {
+  READINESS_PROBE_MAX_TOTAL_MS,
+  readinessProbeDelayMs,
+  readinessProbeExhausted,
+} from "./readiness-schedule.ts";
+import { CONNECTOR_TOKEN_READY_EVENT } from "./types.ts";
+
+export type ConnectorWaitStatus =
+  | "idle"
+  | "waiting"
+  | "timed_out"
+  | "not_embedded";
+
+export const READINESS_PROBE_TIMEOUT_MS = 10_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    const settle = (value: T | null) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    promise.then(settle, () => settle(null));
+  });
+}
+
+async function isConnectorReady(): Promise<boolean> {
+  const result = await withTimeout(
+    getConnectorReadiness(),
+    READINESS_PROBE_TIMEOUT_MS,
+  );
+  return result?.ready === true;
+}
+
+/**
+ * While `waiting` is true (a connector call returned `pending`), probes the
+ * server for the connector token and calls `refetch` once it is present. The
+ * probe is a header check on the app's own server — it never reaches the gate.
+ * A `connector-token-ready` bridge event from the Grok preview chrome triggers
+ * `refetch` immediately. A top-level page (download/export, local dev, the
+ * sandbox's own `npm run preview`) is not framed by any preview, so no token
+ * can ever arrive: the hook reports `not_embedded` without probing. Any framed
+ * page probes, even when the parent origin cannot be resolved (empty referrer,
+ * no `ancestorOrigins`): the token comes through the preview proxy, and the
+ * bridge event is only the faster signal.
+ */
+export function useRefetchWhenConnectorReady(
+  waiting: boolean,
+  refetch: () => unknown,
+): ConnectorWaitStatus {
+  const refetchRef = useRef(refetch);
+  const [timedOut, setTimedOut] = useState(false);
+  const [notEmbedded, setNotEmbedded] = useState(false);
+
+  useEffect(() => {
+    refetchRef.current = refetch;
+  }, [refetch]);
+
+  useEffect(() => {
+    if (!waiting) return;
+    if (!isFramed()) {
+      setNotEmbedded(true);
+      return () => setNotEmbedded(false);
+    }
+    let cancelled = false;
+    let refetching = false;
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const startedAt = Date.now();
+
+    const runRefetch = async () => {
+      if (refetching) return;
+      refetching = true;
+      try {
+        await refetchRef.current();
+      } catch {
+        // The query owns its own error state; a failed refetch must not stop
+        // the probe loop.
+      } finally {
+        refetching = false;
+      }
+    };
+    const schedule = () => {
+      timer = setTimeout(probe, readinessProbeDelayMs(attempt));
+      attempt += 1;
+    };
+    const probe = async () => {
+      if (cancelled || readinessProbeExhausted(startedAt, Date.now())) return;
+      const ready = await isConnectorReady();
+      if (cancelled) return;
+      if (ready) await runRefetch();
+      if (!cancelled) schedule();
+    };
+    const onTokenReady = () => {
+      void runRefetch();
+    };
+    // Time-based terminal state: a probe that never settles or a refetch that
+    // throws cannot leave the UI on "waiting" forever.
+    const deadline = setTimeout(() => {
+      if (!cancelled) setTimedOut(true);
+    }, READINESS_PROBE_MAX_TOTAL_MS);
+
+    window.addEventListener(CONNECTOR_TOKEN_READY_EVENT, onTokenReady);
+    schedule();
+    return () => {
+      cancelled = true;
+      clearTimeout(deadline);
+      if (timer !== undefined) clearTimeout(timer);
+      window.removeEventListener(CONNECTOR_TOKEN_READY_EVENT, onTokenReady);
+      setTimedOut(false);
+    };
+  }, [waiting]);
+
+  if (!waiting) return "idle";
+  if (notEmbedded) return "not_embedded";
+  return timedOut ? "timed_out" : "waiting";
+}
+</code></pre>
+</section>
+<section data-file="src/lib/auth/client.ts">
+<h2>src/lib/auth/client.ts</h2>
+<pre><code>import { genericOAuthClient } from "better-auth/client/plugins";
+import { createAuthClient } from "better-auth/react";
+import { runPreSignInSignOut, runSignOut } from "../../../scripts/sign-out-plan.mjs";
+import { GROK_PROVIDERS } from "./providers";
+
+/**
+ * Better Auth client for this React SPA (browser-side).
+ *
+ * Talks to this app's OWN Better Auth at same-origin `/api/auth/*`. In the live
+ * preview the app is an embedded iframe with PARTITIONED cookies, so after a
+ * popup sign-in it can't read the session cookie — it authenticates with a
+ * bearer token instead (captured from the popup, see `signIn`). The `onRequest`
+ * hook attaches that token when present; when deployed (cookie auth) no token
+ * is stored, so nothing changes.
+ *
+ * To sign out call `signOut()` below, NOT `authClient.signOut()`: the raw call
+ * leaves the bearer token in place, and `onRequest` keeps re-attaching it, so
+ * the visitor stays signed in.
+ */
+export const authClient = createAuthClient({
+  plugins: [genericOAuthClient()],
+  fetchOptions: {
+    onRequest(ctx) {
+      const token = getBearerToken();
+      if (token) ctx.headers.set("Authorization", `Bearer ${token}`);
+      return ctx;
+    },
+  },
+});
+
+/**
+ * True when sign-in UI should be shown — i.e. whenever `VITE_AUTH_ENABLED` is
+ * not `"false"`. The shipped template sets it to `"false"`
+ * (`.grok/app-env.json`), which selects the dev user (see `use-current-user`);
+ * with the key removed, sign-in is real in preview (baked preview client) and
+ * when deployed (injected per-app client).
+ */
+export const authEnabled = import.meta.env.VITE_AUTH_ENABLED !== "false";
+
+/** The upstream providers to render sign-in buttons for. */
+export { GROK_PROVIDERS };
+
+// ── Live-preview bearer token ────────────────────────────────────────────────
+// The embedded preview iframe has partitioned cookies, so we keep the session's
+// bearer token in sessionStorage and attach it to every Better Auth request (and
+// to server functions, via `@/lib/auth/middleware`). Empty everywhere except the
+// preview after a popup sign-in, so the cookie path is untouched elsewhere.
+const BEARER_KEY = "grok-auth.bearer-token";
+
+/** The stored preview bearer token, or null. */
+export function getBearerToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage.getItem(BEARER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function setBearerToken(token: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (token) window.sessionStorage.setItem(BEARER_KEY, token);
+    else window.sessionStorage.removeItem(BEARER_KEY);
+  } catch {
+    /* storage unavailable — ignore */
+  }
+}
+
+/**
+ * The sandbox live preview runs this app inside an iframe on a `*.grok-sandbox.com`
+ * host, where a full-page redirect to the broker can't work — so sign-in uses a
+ * popup there and a normal redirect everywhere else.
+ */
+function inLivePreview(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    window.location.hostname.endsWith(".grok-sandbox.com")
+  );
+}
+
+/** Message the popup posts back to the opener once sign-in completes. */
+type PopupMessage = { source: "grok-auth-popup"; token: string | null; error?: string };
+
+/**
+ * Start sign-in with one upstream provider (`providerId` from `GROK_PROVIDERS`),
+ * federating through the Grok auth broker.
+ *
+ * - **Live preview** (`*.grok-sandbox.com` iframe): opens a POPUP to
+ *   `/auth/popup`, served by the template Vite plugin (see `vite.config.ts` +
+ *   `popup.server.ts`) — 302s to the broker/upstream login (no app chrome) and,
+ *   on return, posts the session bearer token back. We store it and refresh the
+ *   session; no top-level navigation of the iframe to the broker.
+ * - **Deployed** (and local non-iframe): a normal full-page redirect into the broker.
+ *
+ * Either way it clears any existing local session FIRST so switching providers
+ * actually switches identity.
+ */
+export async function signIn(
+  providerId: string,
+  opts: { callbackURL?: string; errorCallbackURL?: string } = {},
+): Promise<void> {
+  const callbackURL = opts.callbackURL ?? "/";
+  const errorCallbackURL = opts.errorCallbackURL ?? "/";
+
+  // Open the popup SYNCHRONOUSLY on the user gesture — before any await
+  // (including signOut). Awaiting first drops user-gesture privilege in some
+  // browsers when the opener is a cross-origin live-preview iframe.
+  const popup = inLivePreview() ? openSignInPopup(providerId) : null;
+
+  // Clear any prior session so switching providers actually switches identity.
+  // Bounded because the popup is already open — a request that never settles
+  // would leave it hanging — but bounded PER ENVIRONMENT: only the server can
+  // end a deployed session, so cutting it short at the preview's 1.5s would
+  // start OAuth with the old session still live.
+  await runPreSignInSignOut({
+    livePreview: inLivePreview(),
+    hasBearer: Boolean(getBearerToken()),
+    requestSignOut: () => authClient.signOut(),
+    clearToken: () => setBearerToken(null),
+  });
+
+  if (inLivePreview()) {
+    if (!popup) throw new Error("Pop-up blocked — allow pop-ups for sign-in");
+    const token = await waitForPopupToken(popup);
+    if (!token) throw new Error("Sign-in was cancelled or failed");
+    setBearerToken(token);
+    // Refresh the client session store with the bearer attached (onRequest).
+    // Avoid a full iframe reload when we're already on the destination — that
+    // reload was the slow "still loading after the popup closed" feeling.
+    try {
+      await authClient.getSession();
+    } catch {
+      /* session store will recover on next useSession fetch */
+    }
+    if (typeof window !== "undefined") {
+      const dest = new URL(callbackURL, window.location.origin);
+      const here = window.location;
+      if (dest.origin !== here.origin || dest.pathname !== here.pathname || dest.search !== here.search) {
+        window.location.href = callbackURL;
+      }
+    }
+    return;
+  }
+
+  const { data, error } = await authClient.signIn.oauth2({
+    providerId,
+    callbackURL,
+    errorCallbackURL,
+  });
+  if (error) throw new Error(error.message ?? "Sign-in failed");
+  if (data?.url) window.location.href = data.url;
+}
+
+/**
+ * Open `/auth/popup` in a new window. Must run synchronously inside the click
+ * handler (no await before this). The path is served by the template Vite
+ * plugin (`authPopupPlugin` in vite.config.ts) — NOT by a React route.
+ *
+ * Opens the real URL directly (not about:blank → assign). From a cross-origin
+ * iframe the about:blank dance often fails on the first click and the window
+ * ends up showing the app shell.
+ */
+function openSignInPopup(providerId: string): Window | null {
+  const origin = window.location.origin;
+  const url = `${origin}/auth/popup?providerId=${encodeURIComponent(providerId)}`;
+  // Unique name per attempt so a prior attempt stuck on the SPA is not reused.
+  const name = `grok-signin-${Date.now()}`;
+  return window.open(url, name, "popup,width=500,height=650");
+}
+
+/**
+ * Wait for the popup's completion page to postMessage the session bearer (or
+ * for the user to dismiss the popup).
+ */
+function waitForPopupToken(popup: Window): Promise<string | null> {
+  return new Promise((resolve) => {
+    const origin = window.location.origin;
+    let settled = false;
+    let closeTimer: number | undefined;
+    const settle = (token: string | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(token);
+    };
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== origin) return;
+      const data = event.data as PopupMessage | undefined;
+      if (!data || data.source !== "grok-auth-popup") return;
+      settle(data.token ?? null);
+    };
+    // Fallback when the user dismisses the popup. Grace period lets the
+    // completion page's postMessage win over a racing `popup.closed`.
+    const pollTimer = window.setInterval(() => {
+      if (!popup.closed) return;
+      window.clearInterval(pollTimer);
+      closeTimer = window.setTimeout(() => settle(null), 400);
+    }, 300);
+    function cleanup() {
+      window.clearInterval(pollTimer);
+      if (closeTimer !== undefined) window.clearTimeout(closeTimer);
+      window.removeEventListener("message", onMessage);
+    }
+    window.addEventListener("message", onMessage);
+  });
+}
+
+/**
+ * Sign out of THIS app's local session, clear the preview token, then redirect.
+ *
+ * Use this, never `authClient.signOut()` — see the note on `authClient`.
+ * Sequencing lives in `scripts/sign-out-plan.mjs` so it can be unit-tested.
+ *
+ * **Rejects when deployed if the server never confirms.** There the session is
+ * an HttpOnly cookie only the server can clear, so redirecting anyway would
+ * report a sign-out that did not happen. `<UserButton />` handles that for you;
+ * a hand-rolled control must catch it and let the visitor retry. In the live
+ * preview the local clear is sufficient, so it always resolves.
+ */
+export async function signOut(redirectTo = "/"): Promise<void> {
+  await runSignOut({
+    livePreview: inLivePreview(),
+    hasBearer: Boolean(getBearerToken()),
+    // Better Auth resolves with `{ error }` instead of rejecting, so surface a
+    // failed response as a rejection for the sequence to act on.
+    requestSignOut: async () => {
+      const { error } = await authClient.signOut();
+      if (error) throw new Error(error.message ?? "Sign-out failed");
+    },
+    clearToken: () => setBearerToken(null),
+    redirect: () => {
+      window.location.href = redirectTo;
+    },
+  });
+}
+</code></pre>
+</section>
+<section data-file="src/lib/auth/email-password.ts">
+<h2>src/lib/auth/email-password.ts</h2>
+<pre><code>/**
+ * Local email/password sign-in (this app's Better Auth DB — not the broker).
+ *
+ * Off by default. To enable: set `emailAndPasswordEnabled` to `true` below,
+ * then build sign-up / sign-in forms with `authClient.signUp.email` /
+ * `authClient.signIn.email` from `@/lib/auth/client` (see the auth skill).
+ *
+ * Do NOT edit `server.ts` for this — that file is frozen pre-wired config.
+ */
+export const emailAndPasswordEnabled = false;
+</code></pre>
+</section>
+<section data-file="src/lib/auth/gate-identity.server.ts">
+<h2>src/lib/auth/gate-identity.server.ts</h2>
+<pre><code>import {
+  importJWK,
+  jwtVerify,
+  type JWK,
+  type JWTVerifyGetKey,
+} from "jose";
+import { env, isWorkspacePreview } from "../env.server.ts";
+
+export const GATE_IDENTITY_HEADER = "x-grok-identity";
+export const GATE_JWKS_PATH = "/__gate/identity-key";
+
+const JWKS_CACHE_TTL_MS = 300_000;
+const PREVIEW_AUDIENCE = "preview";
+export const PREVIEW_GATE_ORIGIN = "http://127.0.0.1:6014";
+const FALLBACK_EMAIL_DOMAIN = "viewer.grok.invalid";
+const FALLBACK_NAME = "Grok user";
+
+export type GateIdentity = {
+  sub: string;
+  email: string | null;
+  name: string | null;
+  teamId: string | null;
+};
+
+export type GateJwks = { keys: JWK[] };
+
+export type JwksFetch = (url: string) => Promise<GateJwks | null>;
+
+export function gateIdentityEnabled(): boolean {
+  return env("VITE_AUTH_ENABLED") !== "false";
+}
+
+export function gateTokenAudience(): string {
+  if (isWorkspacePreview()) return PREVIEW_AUDIENCE;
+  return `app:${env("GROK_PROJECT_ID")}`;
+}
+
+async function defaultJwksFetch(url: string): Promise<GateJwks | null> {
+  try {
+    const res = await fetch(url, {
+      headers: { accept: "application/json" },
+      redirect: "manual",
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as GateJwks;
+    return Array.isArray(body?.keys) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+const jwksCache = new Map<string, { jwks: GateJwks; fetchedAt: number }>();
+
+export function gateKeyResolver(
+  url: string,
+  jwksFetch: JwksFetch = defaultJwksFetch,
+): JWTVerifyGetKey {
+  return async (protectedHeader) => {
+    const kid =
+      typeof protectedHeader.kid === "string" ? protectedHeader.kid : undefined;
+    const findKey = (jwks: GateJwks): JWK | undefined =>
+      jwks.keys.find(
+        (k) =>
+          k.kty === "OKP" && k.crv === "Ed25519" && (!kid || k.kid === kid),
+      );
+
+    let entry = jwksCache.get(url);
+    if (!entry || Date.now() - entry.fetchedAt > JWKS_CACHE_TTL_MS) {
+      const jwks = await jwksFetch(url);
+      if (jwks) {
+        entry = { jwks, fetchedAt: Date.now() };
+        jwksCache.set(url, entry);
+      }
+    }
+
+    let key = entry ? findKey(entry.jwks) : undefined;
+    if (!key) {
+      const jwks = await jwksFetch(url);
+      if (jwks) {
+        entry = { jwks, fetchedAt: Date.now() };
+        jwksCache.set(url, entry);
+        key = findKey(jwks);
+      }
+    }
+    if (!key) {
+      throw new Error("no gate identity key matches the token kid");
+    }
+    return importJWK(key, "EdDSA");
+  };
+}
+
+export type VerifyGateIdentityTokenOptions = {
+  issuer: string;
+  audience: string;
+  getKey: JWTVerifyGetKey;
+};
+
+export async function verifyGateIdentityToken(
+  token: string,
+  options: VerifyGateIdentityTokenOptions,
+): Promise<GateIdentity | null> {
+  try {
+    const { payload } = await jwtVerify(token, options.getKey, {
+      algorithms: ["EdDSA"],
+      issuer: options.issuer,
+      audience: options.audience,
+      requiredClaims: ["sub", "iat", "exp"],
+      maxTokenAge: "10 minutes",
+    });
+    const sub = typeof payload.sub === "string" ? payload.sub.trim() : "";
+    if (!sub) return null;
+    return {
+      sub,
+      email: typeof payload.email === "string" ? payload.email : null,
+      name: typeof payload.name === "string" ? payload.name : null,
+      teamId: typeof payload.team_id === "string" ? payload.team_id : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+type GateEndpoints = { issuer: string; jwksUrl: string };
+
+export function resolveGateEndpoints(headers: Headers): GateEndpoints | null {
+  const explicit = env("GROK_GATE_ORIGIN");
+  if (explicit) {
+    const origin = explicit.replace(/\/+$/, "");
+    return { issuer: origin, jwksUrl: `${origin}${GATE_JWKS_PATH}` };
+  }
+
+  if (isWorkspacePreview()) {
+    return {
+      issuer: PREVIEW_GATE_ORIGIN,
+      jwksUrl: `${PREVIEW_GATE_ORIGIN}${GATE_JWKS_PATH}`,
+    };
+  }
+
+  const xf = headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const host = (xf || headers.get("host") || "")
+    .split(":")[0]
+    ?.trim()
+    .toLowerCase();
+  if (!host) return null;
+
+  let issuer: string | null = null;
+  if (
+    host === "app-builder-testing.com" ||
+    host.endsWith(".app-builder-testing.com")
+  ) {
+    issuer = "https://gate.app-builder-testing.com";
+  } else if (host === "grok.me" || host.endsWith(".grok.me")) {
+    issuer = "https://gate.grok.me";
+  }
+  if (!issuer) return null;
+
+  return { issuer, jwksUrl: `${issuer}${GATE_JWKS_PATH}` };
+}
+
+export type GateLinkedAccount = { providerId: string; accountId: string };
+
+export function sessionBoundToGateIdentity(
+  accounts: readonly GateLinkedAccount[],
+  identitySub: string,
+  gateProviderId: string,
+): boolean {
+  return accounts.some(
+    (account) =>
+      account.providerId === gateProviderId &&
+      account.accountId === identitySub,
+  );
+}
+
+export async function gateIdentityFromHeaders(
+  headers: Headers,
+  jwksFetch?: JwksFetch,
+): Promise<GateIdentity | null> {
+  if (!gateIdentityEnabled()) return null;
+  const token = headers.get(GATE_IDENTITY_HEADER)?.trim();
+  if (!token) return null;
+  const endpoints = resolveGateEndpoints(headers);
+  if (!endpoints) return null;
+  return verifyGateIdentityToken(token, {
+    issuer: endpoints.issuer,
+    audience: gateTokenAudience(),
+    getKey: gateKeyResolver(endpoints.jwksUrl, jwksFetch),
+  });
+}
+
+export type GateUserInfo = {
+  id: string;
+  email: string;
+  emailVerified: boolean;
+  name: string;
+};
+
+export function gateIdentityUserInfo(identity: GateIdentity): GateUserInfo {
+  return {
+    id: identity.sub,
+    email: (
+      identity.email ?? `${identity.sub}@${FALLBACK_EMAIL_DOMAIN}`
+    ).toLowerCase(),
+    emailVerified: Boolean(identity.email),
+    name: identity.name ?? FALLBACK_NAME,
+  };
+}
+</code></pre>
+</section>
+<section data-file="src/lib/auth/gate-identity.test.ts">
+<h2>src/lib/auth/gate-identity.test.ts</h2>
+<pre><code>import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, type KeyObject } from "node:crypto";
+import { SignJWT, exportJWK, type JWK } from "jose";
+import {
+  gateIdentityEnabled,
+  gateIdentityFromHeaders,
+  gateIdentityUserInfo,
+  gateKeyResolver,
+  gateTokenAudience,
+  sessionBoundToGateIdentity,
+  verifyGateIdentityToken,
+  type GateJwks,
+} from "./gate-identity.server.ts";
+
+const ISSUER = "https://gate.app-builder-testing.com";
+const AUDIENCE = "app:proj-123";
+
+type TestKey = { privateKey: KeyObject; jwk: JWK; kid: string };
+
+async function makeKey(kid: string): Promise<TestKey> {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const jwk = await exportJWK(publicKey);
+  return {
+    privateKey,
+    kid,
+    jwk: { ...jwk, alg: "EdDSA", use: "sig", kid },
+  };
+}
+
+type SignOptions = {
+  issuer?: string;
+  audience?: string;
+  expiresIn?: number;
+  issuedAt?: number;
+  omitExp?: boolean;
+};
+
+async function signToken(
+  key: TestKey,
+  claims: Record<string, unknown>,
+  options: SignOptions = {},
+): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const jwt = new SignJWT(claims)
+    .setProtectedHeader({ alg: "EdDSA", kid: key.kid })
+    .setIssuer(options.issuer ?? ISSUER)
+    .setAudience(options.audience ?? AUDIENCE)
+    .setIssuedAt(options.issuedAt ?? now);
+  if (!options.omitExp) {
+    jwt.setExpirationTime((options.issuedAt ?? now) + (options.expiresIn ?? 300));
+  }
+  return jwt.sign(key.privateKey);
+}
+
+function staticJwks(keys: JWK[]): {
+  fetchImpl: (url: string) => Promise<GateJwks | null>;
+  calls: () => number;
+} {
+  let count = 0;
+  return {
+    fetchImpl: async () => {
+      count += 1;
+      return { keys };
+    },
+    calls: () => count,
+  };
+}
+
+let urlCounter = 0;
+function uniqueUrl(): string {
+  urlCounter += 1;
+  return `https://test-${urlCounter}.invalid/__gate/identity-key`;
+}
+
+describe("verifyGateIdentityToken", () => {
+  it("returns the identity for a valid token", async () => {
+    const key = await makeKey("k1");
+    const token = await signToken(key, {
+      sub: "user-1",
+      email: "viewer@example.com",
+      name: "Viewer",
+      team_id: "team-9",
+      jti: "j1",
+    });
+    const identity = await verifyGateIdentityToken(token, {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      getKey: gateKeyResolver(uniqueUrl(), staticJwks([key.jwk]).fetchImpl),
+    });
+    assert.deepEqual(identity, {
+      sub: "user-1",
+      email: "viewer@example.com",
+      name: "Viewer",
+      teamId: "team-9",
+    });
+  });
+
+  it("omits optional claims as nulls", async () => {
+    const key = await makeKey("k1");
+    const token = await signToken(key, { sub: "user-2", jti: "j2" });
+    const identity = await verifyGateIdentityToken(token, {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      getKey: gateKeyResolver(uniqueUrl(), staticJwks([key.jwk]).fetchImpl),
+    });
+    assert.deepEqual(identity, {
+      sub: "user-2",
+      email: null,
+      name: null,
+      teamId: null,
+    });
+  });
+
+  it("rejects a wrong audience", async () => {
+    const key = await makeKey("k1");
+    const token = await signToken(
+      key,
+      { sub: "user-1" },
+      { audience: "app:other-project" },
+    );
+    const identity = await verifyGateIdentityToken(token, {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      getKey: gateKeyResolver(uniqueUrl(), staticJwks([key.jwk]).fetchImpl),
+    });
+    assert.equal(identity, null);
+  });
+
+  it("rejects a wrong issuer", async () => {
+    const key = await makeKey("k1");
+    const token = await signToken(
+      key,
+      { sub: "user-1" },
+      { issuer: "https://evil.example.com" },
+    );
+    const identity = await verifyGateIdentityToken(token, {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      getKey: gateKeyResolver(uniqueUrl(), staticJwks([key.jwk]).fetchImpl),
+    });
+    assert.equal(identity, null);
+  });
+
+  it("rejects an expired token", async () => {
+    const key = await makeKey("k1");
+    const past = Math.floor(Date.now() / 1000) - 3600;
+    const token = await signToken(
+      key,
+      { sub: "user-1" },
+      { issuedAt: past, expiresIn: 300 },
+    );
+    const identity = await verifyGateIdentityToken(token, {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      getKey: gateKeyResolver(uniqueUrl(), staticJwks([key.jwk]).fetchImpl),
+    });
+    assert.equal(identity, null);
+  });
+
+  it("rejects a token without exp", async () => {
+    const key = await makeKey("k1");
+    const token = await signToken(key, { sub: "user-1" }, { omitExp: true });
+    const identity = await verifyGateIdentityToken(token, {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      getKey: gateKeyResolver(uniqueUrl(), staticJwks([key.jwk]).fetchImpl),
+    });
+    assert.equal(identity, null);
+  });
+
+  it("rejects a token signed by a different key with the same kid", async () => {
+    const trusted = await makeKey("k1");
+    const attacker = await makeKey("k1");
+    const token = await signToken(attacker, { sub: "user-1" });
+    const identity = await verifyGateIdentityToken(token, {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      getKey: gateKeyResolver(uniqueUrl(), staticJwks([trusted.jwk]).fetchImpl),
+    });
+    assert.equal(identity, null);
+  });
+
+  it("refetches the JWKS when the kid rotates", async () => {
+    const oldKey = await makeKey("k-old");
+    const newKey = await makeKey("k-new");
+    const url = uniqueUrl();
+    let calls = 0;
+    let published: JWK[] = [oldKey.jwk];
+    const fetchImpl = async (): Promise<GateJwks> => {
+      calls += 1;
+      return { keys: published };
+    };
+    const getKey = gateKeyResolver(url, fetchImpl);
+
+    const first = await verifyGateIdentityToken(
+      await signToken(oldKey, { sub: "user-1" }),
+      { issuer: ISSUER, audience: AUDIENCE, getKey },
+    );
+    assert.equal(first?.sub, "user-1");
+    assert.equal(calls, 1);
+
+    published = [newKey.jwk];
+    const second = await verifyGateIdentityToken(
+      await signToken(newKey, { sub: "user-1" }),
+      { issuer: ISSUER, audience: AUDIENCE, getKey },
+    );
+    assert.equal(second?.sub, "user-1");
+    assert.equal(calls, 2);
+  });
+});
+
+describe("gateIdentityFromHeaders", () => {
+  it("verifies the header token end to end and fails closed without it", async () => {
+    const key = await makeKey("k1");
+    const { fetchImpl } = staticJwks([key.jwk]);
+    process.env.GROK_PROJECT_ID = "proj-123";
+    process.env.GROK_GATE_ORIGIN = ISSUER;
+    try {
+      const token = await signToken(key, {
+        sub: "user-1",
+        email: "viewer@example.com",
+      });
+      const withToken = await gateIdentityFromHeaders(
+        new Headers({ "x-grok-identity": token }),
+        fetchImpl,
+      );
+      assert.equal(withToken?.sub, "user-1");
+
+      const withoutToken = await gateIdentityFromHeaders(
+        new Headers(),
+        fetchImpl,
+      );
+      assert.equal(withoutToken, null);
+    } finally {
+      delete process.env.GROK_PROJECT_ID;
+      delete process.env.GROK_GATE_ORIGIN;
+    }
+  });
+
+  it("activates on a deployed-shaped request without GROK_GATE_ORIGIN", async () => {
+    const key = await makeKey("k-deployed");
+    const fetchedFrom: string[] = [];
+    const fetchImpl = async (url: string): Promise<GateJwks> => {
+      fetchedFrom.push(url);
+      return { keys: [key.jwk] };
+    };
+    process.env.GROK_PROJECT_ID = "proj-123";
+    delete process.env.GROK_GATE_ORIGIN;
+    try {
+      const token = await signToken(key, {
+        sub: "user-1",
+        email: "viewer@example.com",
+      });
+      const identity = await gateIdentityFromHeaders(
+        new Headers({
+          host: "my-app.app-builder-testing.com",
+          "x-grok-identity": token,
+        }),
+        fetchImpl,
+      );
+      assert.equal(identity?.sub, "user-1");
+      assert.equal(
+        fetchedFrom[0],
+        "https://gate.app-builder-testing.com/__gate/identity-key",
+      );
+    } finally {
+      delete process.env.GROK_PROJECT_ID;
+    }
+  });

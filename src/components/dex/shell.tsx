@@ -1,5 +1,5 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { Eye, EyeOff, LogOut, Menu, Search, Trophy, Wallet, X, ChevronDown } from "lucide-react";
+import { Eye, EyeOff, ImageIcon, LogOut, Menu, Search, Trophy, Wallet, X, ChevronDown } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast, Toaster } from "sonner";
 import { Mark, Modal, TokenMark, Wordmark } from "@/components/dex/bits";
@@ -292,7 +292,8 @@ function Header() {
   const path = useRouterState({ select: (s) => s.location.pathname });
   const onPaper = path.startsWith("/whitepaper");
   const chg = xrpChange(snap.xrpUsd);
-  const shownXrp = assets.at > 0 && linked && assets.address === linked.address ? assets.xrp : wallet?.xrp ?? 0;
+  const liveBal = assets.at > 0 && linked && assets.address === linked.address;
+  const shownXrp = liveBal ? assets.xrp : linked ? null : (wallet?.xrp ?? 0);
 
   return (
     <header className="sticky top-0 z-30 border-b border-line bg-navy/95 backdrop-blur">
@@ -304,8 +305,8 @@ function Header() {
           </span>
         </Link>
         <nav className="ml-2 hidden items-center gap-5 text-sm lg:flex">
-          <Link to="/" className="text-mist hover:text-ink">
-            Board
+          <Link to="/nfts" className={path.startsWith("/nfts") ? "text-azure" : "text-mist hover:text-ink"}>
+            NFTs
           </Link>
           <Link to="/leaderboard" className="text-mist hover:text-ink">
             Ranks
@@ -339,7 +340,7 @@ function Header() {
               >
                 <Wallet className="hidden size-4 text-azure sm:block" />
                 <span className="hidden text-2xs tracking-brand text-faint sm:inline">{linkedLabel(linked.provider)}</span>
-                <span className="num truncate">{blur ? "••••" : formatXrp(shownXrp)}</span>
+                <span className="num truncate">{blur ? "••••" : shownXrp == null ? "…" : formatXrp(shownXrp)}</span>
               </button>
             ) : (
               <button type="button" onClick={() => setSignIn(true)} className="flex items-center bg-azure px-2 text-xs font-semibold sm:px-3 sm:text-sm">
@@ -381,17 +382,24 @@ function BlueAd() {
           <AdStat label="Liquidity" value={formatCompactUsd(liquidity)} />
           <AdStat label="Volume" value={formatCompactUsd(volume)} />
         </div>
-        <Link to="/token/$symbol" params={{ symbol: "BLUE" }} className="ml-auto shrink-0 sm:ml-0">
+        <Link to="/token/$symbol" params={{ symbol: "BLUE" }} className="hidden shrink-0 sm:block">
           <Button size="sm">Buy</Button>
         </Link>
       </div>
-      <div className="mx-auto flex items-center gap-3 px-3 pb-2 sm:hidden">
-        <Sparkline prices={prices} />
-        <div className="grid min-w-0 flex-1 grid-cols-3 gap-2">
-          <AdStat label="Mkt cap" value={formatCompactUsd(mcap)} />
-          <AdStat label="Liq" value={formatCompactUsd(liquidity)} />
-          <AdStat label="Vol" value={formatCompactUsd(volume)} />
+      <div className="mx-auto max-w-5xl px-3 pb-2 sm:hidden">
+        <div className="flex items-center gap-3">
+          <Sparkline prices={prices} />
+          <div className="grid min-w-0 flex-1 grid-cols-3 gap-2">
+            <AdStat label="Mkt cap" value={formatCompactUsd(mcap)} />
+            <AdStat label="Liq" value={formatCompactUsd(liquidity)} />
+            <AdStat label="Vol" value={formatCompactUsd(volume)} />
+          </div>
         </div>
+        <Link to="/token/$symbol" params={{ symbol: "BLUE" }} className="mt-2 block">
+          <Button size="sm" className="w-full">
+            Buy
+          </Button>
+        </Link>
       </div>
     </div>
   );
@@ -454,20 +462,21 @@ function BottomNav() {
   const setSearch = useDesk((s) => s.setSearch);
   const items = [
     { to: "/" as const, label: "Markets", icon: Menu, on: path === "/" || path.startsWith("/token") },
+    { to: "/nfts" as const, label: "NFTs", icon: ImageIcon, on: path.startsWith("/nfts") },
     { to: "/leaderboard" as const, label: "Ranks", icon: Trophy, on: path.startsWith("/leaderboard") || path.startsWith("/u/") },
     { to: "/portfolio" as const, label: "Portfolio", icon: Wallet, on: path.startsWith("/portfolio") },
   ];
   return (
     <nav className="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-navy/95 backdrop-blur lg:hidden">
-      <div className="grid grid-cols-4">
-        {items.slice(0, 1).map((item) => (
+      <div className="grid grid-cols-5">
+        {items.slice(0, 2).map((item) => (
           <NavLink key={item.to} {...item} />
         ))}
         <button type="button" onClick={() => setSearch(true)} className="flex h-16 flex-col items-center justify-center gap-1 text-2xs text-mist">
           <Search className="size-5" />
           Search
         </button>
-        {items.slice(1).map((item) => (
+        {items.slice(2).map((item) => (
           <NavLink key={item.to} {...item} />
         ))}
       </div>
@@ -475,7 +484,7 @@ function BottomNav() {
   );
 }
 
-function NavLink({ to, label, icon: Icon, on }: { to: "/" | "/leaderboard" | "/portfolio"; label: string; icon: typeof Menu; on: boolean }) {
+function NavLink({ to, label, icon: Icon, on }: { to: "/" | "/nfts" | "/leaderboard" | "/portfolio"; label: string; icon: typeof Menu; on: boolean }) {
   return (
     <Link to={to} className={cn("flex h-16 flex-col items-center justify-center gap-1 text-2xs", on ? "text-azure" : "text-mist")}>
       <Icon className="size-5" />

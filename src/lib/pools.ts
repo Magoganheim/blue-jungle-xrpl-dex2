@@ -16,7 +16,84 @@ export type LpPool = {
   holders: number;
 };
 
-const HOSTS = ["https://xrplcluster.com", "https://s1.ripple.com:51234"];
+export type PoolPathStep = { currency?: string; issuer?: string; account?: string };
+
+/** Constant-product output. Fee is XRPL trading-fee units (1000 = 1%). */
+export function ammSwapOut(reserveIn: number, reserveOut: number, amountIn: number, feeUnits: number) {
+  if (!(reserveIn > 0) || !(reserveOut > 0) || !(amountIn > 0)) return { out: 0, feePaid: 0, impact: 0, rate: 0 };
+  const feeRate = Math.min(0.01, Math.max(0, feeUnits / 100_000));
+  const inNet = amountIn * (1 - feeRate);
+  const out = reserveOut - (reserveIn * reserveOut) / (reserveIn + inNet);
+  const safeOut = out > 0 && Number.isFinite(out) ? out : 0;
+  const gross = reserveOut - (reserveIn * reserveOut) / (reserveIn + amountIn);
+  const spot = reserveOut / reserveIn;
+  const exec = amountIn > 0 && gross > 0 ? gross / amountIn : 0;
+  const impact = spot > 0 ? Math.max(0, (spot - exec) / spot) : 0;
+  return {
+    out: safeOut,
+    feePaid: amountIn * feeRate,
+    impact: Number.isFinite(impact) ? impact : 0,
+    rate: safeOut > 0 ? amountIn / safeOut : reserveOut > 0 ? reserveIn / reserveOut : 0,
+  };
+}
+
+export const quotePoolPath = createServerFn({ method: "POST" })
+  .validator((input: { account?: string; amm?: string; payCurrency?: string; payIssuer?: string; receive?: string; receiveCurrency?: string; receiveIssuer?: string }) => {
+    const account = (input?.account ?? "").trim();
+    const amm = (input?.amm ?? "").trim();
+    const payCurrency = (input?.payCurrency ?? "").trim().toUpperCase();
+    const payIssuer = (input?.payIssuer ?? "").trim();
+    const receiveCurrency = (input?.receiveCurrency ?? "").trim().toUpperCase();
+    const receiveIssuer = (input?.receiveIssuer ?? "").trim();
+    const receive = (input?.receive ?? "").trim();
+    if (!ADDR.test(account) || !ADDR.test(amm)) throw new Error("Bad account.");
+    if (!assetCode(payCurrency) || !assetCode(receiveCurrency)) throw new Error("Bad currency.");
+    if (payCurrency !== "XRP" && !ADDR.test(payIssuer)) throw new Error("Bad issuer.");
+    if (receiveCurrency !== "XRP" && !ADDR.test(receiveIssuer)) throw new Error("Bad issuer.");
+    if (!/^\d+(\.\d+)?$/.test(receive) || !(Number(receive) > 0)) throw new Error("Bad amount.");
+    return { account, amm, payCurrency, payIssuer, receive, receiveCurrency, receiveIssuer };
+  })
+  .handler(async ({ data }): Promise<{ paths: PoolPathStep[][]; bookOnly: boolean }> => {
+    const destination_amount =
+      data.receiveCurrency === "XRP"
+        ? String(Math.max(1, Math.round(Number(data.receive) * 1_000_000)))
+        : { currency: data.receiveCurrency, issuer: data.receiveIssuer, value: data.receive };
+    const source_currencies = data.payCurrency === "XRP" ? [{ currency: "XRP" }] : [{ currency: data.payCurrency, issuer: data.payIssuer }];
+    const json = await rpc({
+      method: "ripple_path_find",
+      params: [
+        {
+          source_account: data.account,
+          destination_account: data.account,
+          destination_amount,
+          source_currencies,
+          ledger_index: "validated",
+        },
+      ],
+    });
+    const alt = asArray((json?.result as { alternatives?: unknown } | undefined)?.alternatives)[0];
+    const paths = asArray(alt && typeof alt === "object" ? (alt as { paths_computed?: unknown }).paths_computed : []).map((path) =>
+      asArray(path).map((step) => {
+        const row = step && typeof step === "object" ? (step as Record<string, unknown>) : {};
+        const next: PoolPathStep = {};
+        if (typeof row.currency === "string") next.currency = row.currency;
+        if (typeof row.issuer === "string") next.issuer = row.issuer;
+        if (typeof row.account === "string") next.account = row.account;
+        return next;
+      }),
+    );
+    const usable = paths.filter((path) => path.length > 0);
+    const usesAmm = usable.some((path) => path.some((step) => step.account === data.amm));
+    return { paths: usable, bookOnly: usable.length > 0 && !usesAmm };
+  });
+
+function assetCode(code: string) {
+  return code === "XRP" || /^[A-Z0-9]{3}$/.test(code) || /^[A-F0-9]{40}$/.test(code);
+}
+
+function asArray(value: unknown) {
+  return Array.isArray(value) ? value : [];
+}
 const ADDR = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 
 export const findTokenPool = createServerFn({ method: "POST" })
@@ -39,7 +116,7 @@ export const findTokenPool = createServerFn({ method: "POST" })
         tries += 1;
         const info = await rpc({
           method: "amm_info",
-          params: [{ asset: a, asset2: b, ledger_index: "validated" }],
+          params: [{ asset: ammAsset(a), asset2: ammAsset(b), ledger_index: "validated" }],
         });
         const pool = poolFromAmm(info);
         if (pool) return { ok: true, pool };
@@ -50,6 +127,7 @@ export const findTokenPool = createServerFn({ method: "POST" })
 
 async function candidates(query: string, hinted: { currency: string; issuer: string }[]) {
   if (hinted.length) return hinted.slice(0, 4);
+  if (query.trim().toUpperCase() === "XRP") return [{ currency: "XRP", issuer: "" }];
   if (!ADDR.test(query)) return [];
   const info = await rpc({ method: "gateway_balances", params: [{ account: query, ledger_index: "validated" }] });
   const raw = (info?.result as { obligations?: unknown } | undefined)?.obligations;
@@ -86,10 +164,10 @@ function poolFromAmm(json: Record<string, unknown> | null): LpPool | null {
   const result = (json?.result ?? json) as { amm?: Record<string, unknown> } | undefined;
   const amm = result?.amm;
   if (!amm || typeof amm.account !== "string") return null;
-  const left = iou(amm.amount);
-  const right = iou(amm.amount2);
+  const left = sideAmount(amm.amount);
+  const right = sideAmount(amm.amount2);
   const lp = iou(amm.lp_token);
-  if (!left || !right || left.currency === "XRP" || right.currency === "XRP") return null;
+  if (!left || !right || (left.currency === "XRP" && right.currency === "XRP")) return null;
   return {
     account: amm.account,
     c1: left.currency,
@@ -106,6 +184,19 @@ function poolFromAmm(json: Record<string, unknown> | null): LpPool | null {
   };
 }
 
+function ammAsset(row: { currency: string; issuer: string }) {
+  return row.currency === "XRP" ? { currency: "XRP" } : { currency: row.currency, issuer: row.issuer };
+}
+
+function sideAmount(value: unknown) {
+  if (typeof value === "string" && /^[0-9]+$/.test(value)) {
+    const drops = Number(value);
+    if (!Number.isFinite(drops) || drops <= 0) return null;
+    return { currency: "XRP", issuer: "", value: drops / 1_000_000 };
+  }
+  return iou(value);
+}
+
 function iou(value: unknown) {
   if (!value || typeof value !== "object") return null;
   const row = value as { currency?: string; issuer?: string; value?: string };
@@ -115,6 +206,8 @@ function iou(value: unknown) {
   const amount = Number(row.value ?? 0);
   return { currency, issuer, value: Number.isFinite(amount) ? amount : 0 };
 }
+
+const HOSTS = ["https://xrplcluster.com", "https://s1.ripple.com:51234"];
 
 async function rpc(payload: unknown): Promise<Record<string, unknown> | null> {
   for (const host of HOSTS) {

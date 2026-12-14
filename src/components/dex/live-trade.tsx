@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { SlipControl } from "@/components/dex/bits";
 import { cn } from "@/lib/cn";
 import { useDesk } from "@/lib/desk";
-import { deskFeeXrp, FEE_DEST } from "@/lib/fees";
+import { deskFeeXrp, FEE_DEST, slipCap, slipKeep } from "@/lib/fees";
 import { formatAmt, formatPx, formatUsd, formatXrp, shortAddr } from "@/lib/format";
 import { findSwap, liveMarket, tradeSettled } from "@/lib/ledger";
 import { useMarket } from "@/lib/market";
@@ -42,6 +43,7 @@ export function LiveTrade({
   const [asks, setAsks] = useState<Level[]>([]);
   const [bids, setBids] = useState<Level[]>([]);
   const [offers, setOffers] = useState<OpenOffer[]>([]);
+  const [slipPct, setSlipPct] = useState(2);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -214,13 +216,14 @@ export function LiveTrade({
   }
 
   async function marketOrder() {
-    const slip = 0.98;
+    const slip = slipKeep(slipPct);
+    const cap = slipCap(slipPct);
     if (side === "buy") {
       const tokens = (spendN / px) * slip;
       const amount = iou(tokens);
       const found = await findSwap({ data: { from: linked!.address, currency, issuer, side: "buy", amount } });
       const need = sourceDrops(found.source);
-      if (found.paths.length && need > 0 && need <= Math.round(spendN * 1_000_000) * 1.02) {
+      if (found.paths.length && need > 0 && need <= Math.round(spendN * 1_000_000 * cap)) {
         return {
           TransactionType: "Payment",
           Account: linked!.address,
@@ -234,7 +237,7 @@ export function LiveTrade({
       const drops = Math.max(1, Math.round(spendN * px * slip * 1_000_000));
       const found = await findSwap({ data: { from: linked!.address, currency, issuer, side: "sell", amount: String(drops) } });
       const need = sourceIou(found.source);
-      if (found.paths.length && need > 0 && need <= spendN * 1.02) {
+      if (found.paths.length && need > 0 && need <= spendN * cap) {
         return {
           TransactionType: "Payment",
           Account: linked!.address,
@@ -249,7 +252,7 @@ export function LiveTrade({
   }
 
   function limitOffer(cross: boolean) {
-    const slip = mode === "market" ? 0.98 : 1;
+    const slip = mode === "market" ? slipKeep(slipPct) : 1;
     return side === "buy"
       ? {
           TransactionType: "OfferCreate" as const,
@@ -270,16 +273,7 @@ export function LiveTrade({
   return (
     <section className="border-t border-line pt-4">
       <div className="grid items-start gap-4 lg:grid-cols-2">
-        <OrderBook
-          symbol={symbol}
-          asks={asks}
-          bids={bids}
-          offers={offers}
-          busy={busy}
-          onPick={pickLevel}
-          onCancel={(seq) => void cancelOffer(seq)}
-        />
-        <div>
+        <div className="order-1 lg:order-2">
       <p className="text-2xs font-semibold tracking-brand text-azure">MAINNET</p>
       <div className="mt-2 grid grid-cols-2 gap-2">
         <Balance label="Spendable XRP" value={xrp > 0 ? formatXrp(xrp, 4) : "—"} />
@@ -347,6 +341,7 @@ export function LiveTrade({
           </button>
         ))}
       </div>
+      {mode === "market" ? <SlipControl pct={slipPct} onChange={setSlipPct} /> : null}
       <div className="mt-3 rounded-2xl bg-canvas px-3 py-3">
         <div className="flex items-center justify-between text-xs text-mist">
           <span>You receive</span>
@@ -354,9 +349,20 @@ export function LiveTrade({
             {receive > 0 ? formatAmt(receive) : "—"} {side === "buy" ? symbol : "XRP"}
           </span>
         </div>
+        {mode === "market" && receive > 0 ? (
+          <div className="mt-1 flex items-center justify-between text-2xs text-faint">
+            <span>Minimum</span>
+            <span className="num">
+              {formatAmt(receive * slipKeep(slipPct))} {side === "buy" ? symbol : "XRP"}
+            </span>
+          </div>
+        ) : null}
         <p className="mt-1 text-2xs text-faint">
-          Ask {ask > 0 ? formatPx(ask) : "—"} · bid {bid > 0 ? formatPx(bid) : "—"}. Market orders take the book, with 2% slippage, and cancel if they do not
-          cross. Desk fee {fee > 0 ? formatXrp(fee, 6) : "0"} XRP (0.18%, max 4). Buys under 5 XRP pay none. It is its own payment to {shortAddr(FEE_DEST)}, shown in your wallet next to the trade.{" "}
+          Ask {ask > 0 ? formatPx(ask) : "—"} · bid {bid > 0 ? formatPx(bid) : "—"}.{" "}
+          {mode === "market"
+            ? `Market orders take the book, with ${Number.isInteger(slipPct) ? slipPct : slipPct.toFixed(1)}% slippage, and cancel if they do not cross.`
+            : "This limit rests until the book reaches your price."}{" "}
+          Desk fee {fee > 0 ? formatXrp(fee, 6) : "0"} XRP (0.18%, max 4). Buys under 5 XRP pay none. It is its own payment to {shortAddr(FEE_DEST)}, shown in your wallet next to the trade.{" "}
           {side === "buy" && !lined && !tokenLine ? "The first buy also asks you to set the trust line, which locks 0.2 XRP." : ""}
         </p>
       </div>
@@ -367,6 +373,17 @@ export function LiveTrade({
       <Button className="mt-3 w-full" variant={side === "buy" ? "primary" : "navy"} disabled={busy} onClick={() => void trade()}>
         {busy ? "Waiting for your wallet…" : !linked ? "Connect wallet" : `Sign ${side}`}
       </Button>
+        </div>
+        <div className="order-2 lg:order-1">
+          <OrderBook
+            symbol={symbol}
+            asks={asks}
+            bids={bids}
+            offers={offers}
+            busy={busy}
+            onPick={pickLevel}
+            onCancel={(seq) => void cancelOffer(seq)}
+          />
         </div>
       </div>
     </section>

@@ -1,0 +1,1000 @@
+          if (code.toUpperCase() !== want && currency.toUpperCase() !== want && currency.toUpperCase() !== hex) continue;
+        }
+        if (Number(amount) < 0) continue;
+        tokens.push({ code, currency: currency.toUpperCase(), issuer: data.issuer, warning: "" });
+      }
+    }
+    if (!tokens.length) return { ok: false as const, reason: "That issuer has no matching token.", tokens };
+    return { ok: true as const, reason: "", tokens };
+  });
+
+const issuerCache = new Map<string, { at: number; report: IssuerReport }>();
+const bookCache = { at: 0, tokens: [] as Tradable[] };
+
+export const tradableTokens = createServerFn({ method: "GET" }).handler(async () => {
+  if (bookCache.tokens.length && Date.now() - bookCache.at < 60_000) return { tokens: bookCache.tokens };
+  try {
+    const res = await fetch("https://api.xrpl.to/api/tokens?limit=40&sortBy=vol24hxrp", {
+      headers: { accept: "application/json", "user-agent": "XRPLJungleDex/1.0" },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) return { tokens: bookCache.tokens };
+    const json = (await res.json()) as { tokens?: unknown };
+    const tokens: Tradable[] = [];
+    for (const row of asArray(json.tokens)) {
+      if (!row || typeof row !== "object") continue;
+      const raw = row as { issuer?: unknown; currency?: unknown; name?: unknown };
+      const issuer = typeof raw.issuer === "string" ? raw.issuer : "";
+      const currency = typeof raw.currency === "string" ? raw.currency.toUpperCase() : "";
+      if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer)) continue;
+      if (!/^[A-Z0-9]{3}$/.test(currency) && !/^[A-F0-9]{40}$/.test(currency)) continue;
+      const label = typeof raw.name === "string" ? raw.name.trim() : "";
+      const code = /^[A-Za-z0-9]{2,12}$/.test(label) ? label.toUpperCase() : currencyLabel(currency);
+      tokens.push({ code, currency, issuer, launch: false });
+    }
+    if (tokens.length) {
+      bookCache.at = Date.now();
+      bookCache.tokens = tokens;
+    }
+    return { tokens };
+  } catch {
+    return { tokens: bookCache.tokens };
+  }
+});
+
+export function launchPairs(tx: unknown): Tradable[] {
+  if (!tx || typeof tx !== "object") return [];
+  const row = tx as Record<string, unknown>;
+  if (row.TransactionType !== "AMMCreate") return [];
+  const out: Tradable[] = [];
+  for (const field of [row.Amount, row.Amount2]) {
+    if (!field || typeof field !== "object") continue;
+    const iou = field as { currency?: unknown; issuer?: unknown };
+    if (typeof iou.currency !== "string" || typeof iou.issuer !== "string" || iou.currency === "XRP") continue;
+    if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(iou.issuer)) continue;
+    const currency = iou.currency.toUpperCase();
+    out.push({ code: currencyLabel(currency), currency, issuer: iou.issuer, launch: true });
+  }
+  return out;
+}
+
+export const recentPoolCreates = createServerFn({ method: "GET" }).handler(async () => {
+  const found: { currency: string; issuer: string; code: string; ledger: number }[] = [];
+  const seen = new Set<string>();
+  let start = 0;
+  for (let page = 0; page < 30; page++) {
+    const body = asResult(await rpcAny({ method: "tx_history", params: [{ start }] }));
+    if (body.error) break;
+    const txs = asArray(body.txs);
+    if (!txs.length) break;
+    for (const tx of txs) {
+      if (!tx || typeof tx !== "object") continue;
+      const row = tx as Record<string, unknown>;
+      const ledger = Number(row.ledger_index || row.inLedger || 0);
+      for (const pair of launchPairs(row)) {
+        const key = `${pair.currency}:${pair.issuer}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        found.push({ currency: pair.currency, issuer: pair.issuer, code: pair.code, ledger });
+      }
+    }
+    start += txs.length;
+    if (txs.length < 20) break;
+  }
+  const ledgerBody = asResult(await rpcAny({ method: "ledger", params: [{ ledger_index: "validated" }] }));
+  const ledger = ledgerBody.ledger as { ledger_index?: string | number; close_time?: number } | undefined;
+  return { found, index: Number(ledger?.ledger_index || 0), close: Number(ledger?.close_time || 0) };
+});
+
+const gateCache = new Map<string, { at: number; obligations: Record<string, string> }>();
+
+function cleanPairs(input: { pairs?: { currency?: string; issuer?: string }[] } | undefined, limit: number) {
+  return (input?.pairs ?? [])
+    .slice(0, limit)
+    .map((pair) => ({ currency: (pair?.currency ?? "").trim().toUpperCase(), issuer: (pair?.issuer ?? "").trim() }))
+    .filter((pair) => /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(pair.issuer) && (/^[A-Z0-9]{3}$/.test(pair.currency) || /^[A-F0-9]{40}$/.test(pair.currency)));
+}
+
+export const tokenPrices = createServerFn({ method: "POST" })
+  .validator((input: { pairs?: { currency?: string; issuer?: string }[] }) => ({ pairs: cleanPairs(input, 24) }))
+  .handler(async ({ data }) => {
+    const rows: { currency: string; issuer: string; priceXrp: number; liquidityXrp: number }[] = [];
+    await Promise.all(
+      data.pairs.map(async (pair) => {
+        try {
+          rows.push(await spotPrice(pair));
+        } catch {
+          /* the next pass retries this pool */
+        }
+      }),
+    );
+    return { rows };
+  });
+
+async function spotPrice(pair: { currency: string; issuer: string }) {
+  const asset = { currency: pair.currency, issuer: pair.issuer };
+  const info = await rpcAny({
+    method: "amm_info",
+    params: [{ asset: { currency: "XRP" }, asset2: asset, ledger_index: "validated" }],
+  });
+  const amm = readAmm(asResult(info));
+  if (amm && amm.token > 0 && amm.xrp > 0) {
+    return { ...pair, priceXrp: amm.xrp / amm.token, liquidityXrp: amm.xrp * 2 };
+  }
+  const book = await rpcAny({
+    method: "book_offers",
+    params: [{ taker_pays: { currency: "XRP" }, taker_gets: asset, limit: 1, ledger_index: "validated" }],
+  });
+  const offer = asArray(asResult(book).offers)[0];
+  const ask = offer && typeof offer === "object" ? priceFromOffer(offer as Record<string, unknown>, true) : 0;
+  return { ...pair, priceXrp: ask, liquidityXrp: 0 };
+}
+
+export const tokenFigures = createServerFn({ method: "POST" })
+  .validator((input: { pairs?: { currency?: string; issuer?: string }[] }) => {
+    const pairs = (input?.pairs ?? [])
+      .slice(0, 8)
+      .map((pair) => ({ currency: (pair?.currency ?? "").trim().toUpperCase(), issuer: (pair?.issuer ?? "").trim() }))
+      .filter((pair) => /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(pair.issuer) && (/^[A-Z0-9]{3}$/.test(pair.currency) || /^[A-F0-9]{40}$/.test(pair.currency)));
+    return { pairs };
+  })
+  .handler(async ({ data }) => {
+    const rows: { currency: string; issuer: string; priceXrp: number; liquidityXrp: number; supply: number; volumeXrp: number; volumePartial: boolean }[] = [];
+    for (const pair of data.pairs) {
+      try {
+        rows.push(await oneFigure(pair));
+      } catch {
+        /* next pass */
+      }
+    }
+    return { rows };
+  });
+
+async function oneFigure(pair: { currency: string; issuer: string }) {
+  const asset = { currency: pair.currency, issuer: pair.issuer };
+  const [info, obligations] = await Promise.all([
+    rpcAny({ method: "amm_info", params: [{ asset: { currency: "XRP" }, asset2: asset, ledger_index: "validated" }] }),
+    issuedSupply(pair.issuer),
+  ]);
+  const amm = readAmm(asResult(info));
+  let volumeXrp = 0;
+  let volumePartial = true;
+  if (amm?.account) {
+    const tx = await rpcAny({ method: "account_tx", params: [{ account: amm.account, binary: false, limit: 20, forward: false }] });
+    const sized = recentVolume(asArray(asResult(tx).transactions));
+    volumeXrp = sized.volumeXrp;
+    volumePartial = sized.partial;
+  }
+  const supply = Number(obligations[pair.currency] ?? 0);
+  let priceXrp = amm && amm.token > 0 && amm.xrp > 0 ? amm.xrp / amm.token : 0;
+  if (!(priceXrp > 0)) {
+    const book = await rpcAny({
+      method: "book_offers",
+      params: [{ taker_pays: { currency: "XRP" }, taker_gets: asset, limit: 1, ledger_index: "validated" }],
+    });
+    const offer = asArray(asResult(book).offers)[0];
+    if (offer && typeof offer === "object") priceXrp = priceFromOffer(offer as Record<string, unknown>, true);
+  }
+  return {
+    ...pair,
+    priceXrp,
+    liquidityXrp: amm && amm.xrp > 0 ? amm.xrp * 2 : 0,
+    supply: Number.isFinite(supply) ? supply : 0,
+    volumeXrp,
+    volumePartial,
+  };
+}
+
+async function issuedSupply(issuer: string) {
+  const hit = gateCache.get(issuer);
+  if (hit && Date.now() - hit.at < 60_000) return hit.obligations;
+  const gate = await rpcAny({ method: "gateway_balances", params: [{ account: issuer, ledger_index: "validated" }] });
+  const raw = asResult(gate).obligations;
+  const obligations: Record<string, string> = {};
+  if (raw && typeof raw === "object") {
+    for (const [currency, amount] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof amount === "string" || typeof amount === "number") obligations[currency.toUpperCase()] = String(amount);
+    }
+  }
+  gateCache.set(issuer, { at: Date.now(), obligations });
+  return obligations;
+}
+
+function recentVolume(rows: unknown[]) {
+  const now = Math.floor(Date.now() / 1000) - 946684800;
+  let volumeXrp = 0;
+  let seenOld = false;
+  let count = 0;
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const body = row as Record<string, unknown>;
+    const tx = (body.tx_json ?? body.tx ?? body) as Record<string, unknown>;
+    if (tx.TransactionType !== "Payment" && tx.TransactionType !== "OfferCreate") continue;
+    const date = Number(tx.date ?? 0);
+    count += 1;
+    if (date > 0 && now - date > 86_400) {
+      seenOld = true;
+      continue;
+    }
+    volumeXrp += xrpSize(tx);
+  }
+  return { volumeXrp, partial: !seenOld && count >= 20 };
+}
+
+function xrpSize(tx: Record<string, unknown>) {
+  let drops = 0;
+  for (const field of [tx.Amount, tx.SendMax, tx.DeliverMax, tx.TakerPays, tx.TakerGets]) {
+    if (typeof field === "string" && /^\d+$/.test(field)) drops = Math.max(drops, Number(field));
+  }
+  return drops > 0 ? drops / 1_000_000 : 0;
+}
+
+async function allLines(account: string) {
+  const out: WalletLine[] = [];
+  let marker: unknown;
+  for (let page = 0; page < 6; page++) {
+    const json = await rpcAny({
+      method: "account_lines",
+      params: [{ account, ledger_index: "validated", limit: 400, ...(marker ? { marker } : {}) }],
+    });
+    const result = asResult(json);
+    if (result.error) break;
+    for (const row of asArray(result.lines)) {
+      const line = row as Record<string, unknown>;
+      if (typeof line.currency !== "string" || typeof line.account !== "string") continue;
+      const raw = typeof line.balance === "string" ? line.balance : String(line.balance ?? "");
+      const balance = Number(raw);
+      if (!Number.isFinite(balance) || balance <= 0) continue;
+      out.push({ currency: line.currency.toUpperCase(), issuer: line.account, balance, raw });
+    }
+    marker = result.marker;
+    if (!marker) break;
+  }
+  return out;
+}
+
+async function buildIssuerReport(issuer: string): Promise<IssuerReport> {
+  const [info, obligations] = await Promise.all([
+    rpcAny({ method: "account_info", params: [{ account: issuer, ledger_index: "validated" }] }),
+    issuedSupply(issuer),
+  ]);
+  const flags = Number((asResult(info).account_data as { Flags?: number } | undefined)?.Flags ?? 0);
+  const reasons: string[] = [];
+  if (flags & lsfGlobalFreeze) reasons.push("This issuer has frozen every trust line.");
+  if (flags & lsfRequireAuth) reasons.push("This issuer must approve every trust line.");
+  if (flags & lsfAllowTrustLineClawback) reasons.push("This issuer can claw tokens back.");
+  const links: IssuerLink[] = [];
+  let tiny = 0;
+  for (const [currency, amount] of Object.entries(obligations)) {
+    const n = Number(amount);
+    if (!Number.isFinite(n) || n >= 1000) continue;
+    tiny += 1;
+    links.push({ code: currencyLabel(currency), currency, issuer, why: "Almost no supply left." });
+  }
+  if (tiny >= 3) reasons.push("This wallet issued several tokens that each have almost no supply left.");
+  return { flagged: reasons.length > 0, reasons, links: links.slice(0, 8) };
+}
+
+async function feeMatches(hash: string, from: string, drops: string, tag: number) {
+  const json = await rpcAny({ method: "tx", params: [{ transaction: hash, binary: false }] });
+  const result = asResult(json);
+  if (result.error) return false;
+  const tx = (result.tx_json ?? result) as Record<string, unknown>;
+  const meta = (result.meta ?? result.metaData) as { TransactionResult?: string } | undefined;
+  if (meta?.TransactionResult && meta.TransactionResult !== "tesSUCCESS") return false;
+  if (!result.validated && !meta?.TransactionResult) return false;
+  return tx.TransactionType === "Payment" && tx.Account === from && tx.Destination === FEE_DEST && String(tx.Amount) === drops && Number(tx.DestinationTag) === tag;
+}
+
+function balancesMoved(nodes: unknown) {
+  if (!Array.isArray(nodes)) return false;
+  for (const entry of nodes) {
+    if (!entry || typeof entry !== "object") continue;
+    const wrap = entry as Record<string, unknown>;
+    const node = (wrap.ModifiedNode ?? wrap.CreatedNode ?? wrap.DeletedNode) as Record<string, unknown> | undefined;
+    if (!node) continue;
+    const kind = node.LedgerEntryType;
+    if (kind !== "RippleState" && kind !== "AMM") continue;
+    const prev = (node.PreviousFields as { Balance?: unknown } | undefined)?.Balance;
+    const next = (node.FinalFields as { Balance?: unknown } | undefined)?.Balance;
+    if (prev !== undefined && next !== undefined && JSON.stringify(prev) !== JSON.stringify(next)) return true;
+    if (wrap.CreatedNode && kind === "RippleState") return true;
+  }
+  return false;
+}
+
+function pairNotes(info: Record<string, unknown>, amm: Record<string, unknown>) {
+  const flags = Number((info.account_data as { Flags?: number } | undefined)?.Flags ?? 0);
+  const notes: string[] = [];
+  if (flags & lsfGlobalFreeze) notes.push("The issuer has frozen every trust line.");
+  if (flags & lsfRequireAuth) notes.push("The issuer must approve the trust line.");
+  if (flags & lsfAllowTrustLineClawback) notes.push("The issuer can claw tokens back.");
+  if (!readAmm(amm)) notes.push("There is no XRP pool yet.");
+  return notes.join(" ");
+}
+
+function readAmm(result: Record<string, unknown>) {
+  const amm = result.amm as Record<string, unknown> | undefined;
+  if (!amm || typeof amm.account !== "string") return null;
+  const amount = dropsOf(amm.amount);
+  const amount2 = iouOf(amm.amount2);
+  const lp = iouOf(amm.lp_token);
+  return {
+    account: amm.account,
+    xrp: amount,
+    token: amount2.value,
+    tokenCurrency: amount2.currency,
+    lpCurrency: lp.currency,
+    lpSupply: lp.value,
+    tradingFee: Number(amm.trading_fee ?? 0),
+  };
+}
+
+function readLines(json: Record<string, unknown> | null) {
+  if (!json) return [] as { currency: string; issuer: string; balance: number }[];
+  const out: { currency: string; issuer: string; balance: number }[] = [];
+  for (const row of asArray(asResult(json).lines)) {
+    const line = row as Record<string, unknown>;
+    if (typeof line.currency !== "string" || typeof line.account !== "string") continue;
+    const balance = Number(line.balance);
+    if (!Number.isFinite(balance)) continue;
+    out.push({ currency: line.currency.toUpperCase(), issuer: line.account, balance });
+  }
+  return out;
+}
+
+function readXrp(json: Record<string, unknown> | null) {
+  if (!json) return 0;
+  const data = asResult(json).account_data as { Balance?: string; OwnerCount?: number } | undefined;
+  const drops = Number(data?.Balance ?? 0);
+  const owners = Number(data?.OwnerCount ?? 0);
+  const reserve = (1 + owners * 0.2) * 1_000_000;
+  return Math.max(0, (drops - reserve) / 1_000_000);
+}
+
+function priceFromOffer(offer: Record<string, unknown>, buyingToken: boolean) {
+  const size = offerSize(offer, buyingToken);
+  if (!size) return 0;
+  return size.xrp / size.token;
+}
+
+function bookLevels(json: Record<string, unknown> | null, buyingToken: boolean) {
+  const out: { priceXrp: number; token: number; xrp: number }[] = [];
+  if (!json) return out;
+  for (const raw of asArray(asResult(json).offers)) {
+    if (!raw || typeof raw !== "object") continue;
+    const size = offerSize(raw as Record<string, unknown>, buyingToken);
+    if (!size) continue;
+    out.push({ priceXrp: size.xrp / size.token, token: size.token, xrp: size.xrp });
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+function ownOffers(json: Record<string, unknown> | null, currency: string, issuer: string) {
+  const out: { seq: number; side: "buy" | "sell"; priceXrp: number; token: number; xrp: number }[] = [];
+  if (!json) return out;
+  for (const raw of asArray(asResult(json).offers)) {
+    if (!raw || typeof raw !== "object") continue;
+    const offer = raw as Record<string, unknown>;
+    const seq = Number(offer.seq);
+    if (!Number.isFinite(seq)) continue;
+    const pays = offer.taker_pays ?? offer.TakerPays;
+    const gets = offer.taker_gets ?? offer.TakerGets;
+    if (typeof gets === "string" && sameIou(pays, currency, issuer)) {
+      const size = offerSize({ taker_pays_funded: pays, taker_gets_funded: gets, TakerPays: pays, TakerGets: gets }, false);
+      if (size) out.push({ seq, side: "buy", priceXrp: size.xrp / size.token, token: size.token, xrp: size.xrp });
+    } else if (typeof pays === "string" && sameIou(gets, currency, issuer)) {
+      const size = offerSize({ taker_pays_funded: pays, taker_gets_funded: gets, TakerPays: pays, TakerGets: gets }, true);
+      if (size) out.push({ seq, side: "sell", priceXrp: size.xrp / size.token, token: size.token, xrp: size.xrp });
+    }
+  }
+  return out;
+}
+
+function offerSize(offer: Record<string, unknown>, buyingToken: boolean) {
+  const pays = offer.taker_pays_funded ?? offer.TakerPays;
+  const gets = offer.taker_gets_funded ?? offer.TakerGets;
+  const xrp = dropsOf(buyingToken ? pays : gets);
+  const token = (buyingToken ? iouOf(gets) : iouOf(pays)).value;
+  if (!(xrp > 0) || !(token > 0)) return null;
+  return { xrp, token };
+}
+
+function sameIou(value: unknown, currency: string, issuer: string) {
+  if (!value || typeof value !== "object") return false;
+  const row = value as { currency?: string; issuer?: string };
+  return (row.currency ?? "").toUpperCase() === currency && row.issuer === issuer;
+}
+
+function dropsOf(value: unknown) {
+  return typeof value === "string" ? Number(value) / 1_000_000 : 0;
+}
+
+function iouOf(value: unknown) {
+  if (!value || typeof value !== "object") return { currency: "", value: 0 };
+  const row = value as { currency?: string; value?: string };
+  return { currency: (row.currency ?? "").toUpperCase(), value: Number(row.value ?? 0) };
+}
+
+export function currencyLabel(code: string) {
+  if (/^[A-Z0-9]{3}$/.test(code)) return code;
+  if (/^[A-Fa-f0-9]{40}$/.test(code)) {
+    let text = "";
+    for (let i = 0; i < code.length; i += 2) text += String.fromCharCode(parseInt(code.slice(i, i + 2), 16));
+    const trimmed = text.replace(/\0/g, "").trim();
+    if (/^[A-Za-z0-9]{2,12}$/.test(trimmed)) return trimmed.toUpperCase();
+  }
+  return code.length > 8 ? `${code.slice(0, 4)}…${code.slice(-4)}` : code;
+}
+
+export function canonicalCurrency(input: string) {
+  const raw = input.trim();
+  if (/^[A-Z0-9]{3}$/.test(raw)) return raw;
+  if (/^[A-Fa-f0-9]{40}$/.test(raw)) return raw.toUpperCase();
+  if (!/^[A-Za-z0-9]{3,12}$/.test(raw)) throw new Error("Use a currency code or 40-character hex.");
+  const bytes = Array.from({ length: 20 }, (_, i) => raw.toUpperCase().charCodeAt(i) || 0);
+  return bytes.map((b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+function safeCanonical(input: string) {
+  try {
+    return canonicalCurrency(input);
+  } catch {
+    return "";
+  }
+}
+
+function swapSource(value: unknown): SwapSource {
+  if (typeof value === "string") return value;
+  if (!value || typeof value !== "object") return null;
+  const row = value as { currency?: unknown; issuer?: unknown; value?: unknown };
+  if (typeof row.value !== "string") return null;
+  return { currency: typeof row.currency === "string" ? row.currency : "", issuer: typeof row.issuer === "string" ? row.issuer : "", value: row.value };
+}
+
+function asResult(json: Record<string, unknown>) {
+  const result = json.result;
+  return result && typeof result === "object" ? (result as Record<string, unknown>) : {};
+}
+
+function asArray(value: unknown) {
+  return Array.isArray(value) ? value : [];
+}
+
+async function rpc(payload: unknown) {
+  return (await rpcAny(payload)) as { result?: { transactions?: { hash?: string; tx?: Record<string, unknown>; tx_json?: Record<string, unknown>; meta?: Record<string, unknown> }[] } };
+}
+
+async function rpcAny(payload: unknown): Promise<Record<string, unknown>> {
+  let last = "Ledger lookup failed.";
+  for (const host of HOSTS) {
+    try {
+      const res = await fetch(host, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        last = `Ledger lookup failed (${res.status}).`;
+        continue;
+      }
+      return (await res.json()) as Record<string, unknown>;
+    } catch {
+      last = "Ledger lookup failed.";
+    }
+  }
+  throw new Error(last);
+}
+</code></pre>
+</section>
+<section data-file="src/lib/live-board.ts">
+<h2>src/lib/live-board.ts</h2>
+<pre><code>import { createServerFn } from "@tanstack/react-start";
+import { tokenFigures, tokenPrices } from "@/lib/ledger";
+import { allTokens, applyLiveBoard, applyLiveFigures, applyPoolPrices, type LiveQuote } from "@/lib/market";
+
+export type LiveBoard = {
+  updated: number;
+  xrpUsd: number;
+  xrpChange24h: number | null;
+  tokens: LiveQuote[];
+};
+
+const EMPTY: LiveBoard = { updated: 0, xrpUsd: 0, xrpChange24h: null, tokens: [] };
+let cache: { at: number; board: LiveBoard } | null = null;
+
+export const liveBoard = createServerFn({ method: "GET" }).handler(async (): Promise<LiveBoard> => {
+  if (cache && Date.now() - cache.at < 4_000) return cache.board;
+  try {
+    const board = await pullBoard();
+    if (board.tokens.length === 0 && cache) return cache.board;
+    cache = { at: Date.now(), board };
+    return board;
+  } catch {
+    return cache?.board ?? EMPTY;
+  }
+});
+
+let booted = false;
+
+export function bootLiveBoard() {
+  if (booted || typeof window === "undefined") return;
+  booted = true;
+  const run = () => {
+    void liveBoard()
+      .then((board) => {
+        if (board.tokens.length) applyLiveBoard(board);
+      })
+      .catch(() => undefined);
+  };
+  run();
+  window.setInterval(run, 6_000);
+}
+
+let figures = false;
+
+export function bootTokenFigures() {
+  if (figures || typeof window === "undefined") return;
+  figures = true;
+  let running = false;
+  const run = async () => {
+    if (running) return;
+    const due = allTokens()
+      .filter((token) => token.live && token.currency && token.issuer && Date.now() - (token.statsAt ?? 0) > 10_000)
+      .sort((a, b) => {
+        const aThin = a.priceUsd > 0 && a.mcapUsd > 0 && a.liquidityUsd > 0 ? 1 : 0;
+        const bThin = b.priceUsd > 0 && b.mcapUsd > 0 && b.liquidityUsd > 0 ? 1 : 0;
+        if (aThin !== bThin) return aThin - bThin;
+        return (a.statsAt ?? 0) - (b.statsAt ?? 0);
+      })
+      .slice(0, 8);
+    if (!due.length) return;
+    running = true;
+    try {
+      const res = await tokenFigures({
+        data: { pairs: due.map((token) => ({ currency: token.currency ?? "", issuer: token.issuer })) },
+      });
+      applyLiveFigures(res.rows);
+    } catch {
+      /* Retry on the next pass. */
+    } finally {
+      for (const token of due) token.statsAt = Date.now();
+      running = false;
+    }
+  };
+  window.setTimeout(() => void run(), 2_000);
+  window.setInterval(() => void run(), 6_000);
+}
+
+let prices = false;
+
+export function bootTokenPrices() {
+  if (prices || typeof window === "undefined") return;
+  prices = true;
+  let running = false;
+  const cooled = new Map<string, number>();
+  const run = async () => {
+    if (running) return;
+    const now = Date.now();
+    const due = allTokens()
+      .filter((token) => {
+        if (!token.live || !token.currency || !token.issuer) return false;
+        const key = `${token.currency}:${token.issuer}`;
+        if (now - (cooled.get(key) ?? 0) < 8_000) return false;
+        return now - (token.poolAt ?? 0) > 8_000;
+      })
+      .sort((a, b) => {
+        if (a.issuer === "r4RyVdi2HTRM255khUszqnCNDA7CpfpexV") return -1;
+        if (b.issuer === "r4RyVdi2HTRM255khUszqnCNDA7CpfpexV") return 1;
+        return (a.poolAt ?? 0) - (b.poolAt ?? 0);
+      })
+      .slice(0, 24);
+    if (!due.length) return;
+    running = true;
+    try {
+      const res = await tokenPrices({
+        data: { pairs: due.map((token) => ({ currency: token.currency ?? "", issuer: token.issuer })) },
+      });
+      applyPoolPrices(res.rows);
+    } catch {
+      /* Retry on the next pass. */
+    } finally {
+      const stamp = Date.now();
+      for (const token of due) cooled.set(`${token.currency}:${token.issuer}`, stamp);
+      running = false;
+    }
+  };
+  window.setTimeout(() => void run(), 800);
+  window.setInterval(run, 3_000);
+}
+
+const BOARD_MS = 180_000;
+let listCache: { at: number; rows: unknown[]; xrpPerUsd: number; xrpChange24h: number | null } | null = null;
+
+async function pullBoard(): Promise<LiveBoard> {
+  const list = await getTokens();
+  const xrpUsd = list.xrpPerUsd > 0 ? 1 / list.xrpPerUsd : 0;
+  const seen = new Set<string>();
+  const tokens: LiveQuote[] = [];
+  for (const row of list.rows) {
+    const token = mapToken(row, xrpUsd);
+    if (!token) continue;
+    const key = `${token.currency}:${token.issuer}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tokens.push(token);
+  }
+  return { updated: Date.now(), xrpUsd, xrpChange24h: list.xrpChange24h, tokens };
+}
+
+async function getTokens() {
+  if (listCache && Date.now() - listCache.at < BOARD_MS) return listCache;
+  const res = await fetch("https://api.xrpl.to/v1/tokens?limit=100&sort=marketcap&order=desc", {
+    headers: { accept: "application/json", "user-agent": "XRPLJungleDex/1.0" },
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!res.ok) return listCache ?? { at: 0, rows: [] as unknown[], xrpPerUsd: 0, xrpChange24h: null };
+  const json = (await res.json()) as {
+    tokens?: unknown;
+    exch?: { USD?: unknown };
+    H24?: { xrpPro24h?: unknown };
+  };
+  const change = json.H24?.xrpPro24h;
+  listCache = {
+    at: Date.now(),
+    rows: Array.isArray(json.tokens) ? json.tokens : [],
+    xrpPerUsd: num(json.exch?.USD),
+    xrpChange24h: change == null ? null : num(change),
+  };
+  return listCache;
+}
+
+function mapToken(row: unknown, xrpUsd: number): LiveQuote | null {
+  if (!row || typeof row !== "object" || !(xrpUsd > 0)) return null;
+  const raw = row as Record<string, unknown>;
+  const issuer = typeof raw.issuer === "string" ? raw.issuer : "";
+  const currency = typeof raw.currency === "string" ? raw.currency.toUpperCase() : "";
+  if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer)) return null;
+  if (!/^[A-Z0-9]{3}$/.test(currency) && !/^[A-F0-9]{40}$/.test(currency)) return null;
+  const priceUsd = num(raw.usd);
+  const supply = num(raw.supply);
+  const mcapUsd = num(raw.marketcap) * xrpUsd;
+  const liquidityUsd = num(raw.tvl) * xrpUsd;
+  const volume24hUsd = (num(raw.vol24hxrp) || num(raw.vol24h)) * xrpUsd;
+  if (!(priceUsd > 0) || !Number.isFinite(mcapUsd) || mcapUsd > 1e15) return null;
+  const label = typeof raw.name === "string" ? raw.name.trim() : "";
+  const code = /^[A-Za-z0-9]{2,12}$/.test(label) ? label.toUpperCase() : currencyLabel(currency);
+  const dateon = num(raw.dateon);
+  const ageHours = dateon > 0 ? Math.max(0, (Date.now() - dateon) / 3_600_000) : -1;
+  const verified = raw.verified === 1 || raw.verified === true || raw.kyc === true;
+  const md5 = typeof raw.md5 === "string" && /^[a-f0-9]{32}$/i.test(raw.md5) ? raw.md5.toLowerCase() : "";
+  return {
+    code,
+    name: label || code,
+    currency,
+    issuer,
+    priceUsd,
+    change24h: num(raw.pro24h),
+    change1h: raw.pro1h == null ? undefined : num(raw.pro1h),
+    mcapUsd,
+    liquidityUsd,
+    volume24hUsd,
+    holders: Math.max(0, Math.round(num(raw.holders))),
+    supply,
+    verified,
+    major: mcapUsd >= 1_000_000,
+    ageHours,
+    website: typeof raw.domain === "string" ? raw.domain : "",
+    twitter: twitterOf(raw.social),
+    md5: md5 || undefined,
+  };
+}
+
+function twitterOf(value: unknown) {
+  if (!value || typeof value !== "object") return "";
+  const twitter = (value as { twitter?: unknown }).twitter;
+  return typeof twitter === "string" ? twitter.trim() : "";
+}
+
+function currencyLabel(code: string) {
+  if (/^[A-Z0-9]{3}$/.test(code)) return code;
+  let text = "";
+  for (let i = 0; i < code.length; i += 2) text += String.fromCharCode(parseInt(code.slice(i, i + 2), 16));
+  const trimmed = text.replace(/\0/g, "").replace(/[^A-Za-z0-9]/g, "").trim();
+  if (trimmed.length >= 2) return trimmed.slice(0, 12).toUpperCase();
+  return "TOKEN";
+}
+
+function num(value: unknown) {
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(n) ? n : 0;
+}
+</code></pre>
+</section>
+<section data-file="src/lib/market.ts">
+<h2>src/lib/market.ts</h2>
+<pre><code>import { useSyncExternalStore } from "react";
+
+export type TokenLink = { url: string; type: string; title?: string };
+
+export type TokenMeta = {
+  symbol: string;
+  name: string;
+  about: string;
+  priceUsd: number;
+  change24h: number;
+  mcapUsd: number;
+  volume24hUsd: number;
+  liquidityUsd: number;
+  holders: number;
+  supply: number;
+  wallets24: number;
+  ageHours: number;
+  born?: number;
+  verified: boolean;
+  major: boolean;
+  issuer: string;
+  currency?: string;
+  live?: boolean;
+  icon?: string;
+  banner?: string;
+  links?: TokenLink[];
+  profileAt?: number;
+  md5?: string;
+  change1h?: number;
+  rottenLinks?: { code: string; currency: string; issuer: string; why: string }[];
+  statsAt?: number;
+  poolAt?: number;
+};
+
+export type Trader = {
+  handle: string;
+  name: string;
+  pnl7d: number;
+  volumeUsd: number;
+  winRate: number;
+  followers: number;
+  bio: string;
+};
+
+export type Post = {
+  id: string;
+  handle: string;
+  kind: "trade" | "thesis" | "post";
+  symbol?: string;
+  side?: "buy" | "sell";
+  text: string;
+  ago: string;
+  comments: number;
+  likes: number;
+};
+
+export type Candle = { t: number; o: number; h: number; l: number; c: number };
+
+export type TapeRow = {
+  id: string;
+  symbol: string;
+  side: "buy" | "sell";
+  xrp: number;
+  tokenAmt: number;
+  ts: number;
+  who: string;
+};
+
+export type Tf = "1m" | "15m" | "1H" | "4H" | "1D";
+
+const ALPHA = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
+
+export function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return function rand() {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function hash(s: string) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export function rAddress(seed: number) {
+  const rnd = mulberry32(seed);
+  let s = "r";
+  for (let i = 0; i < 33; i++) s += ALPHA[Math.floor(rnd() * ALPHA.length)] ?? "r";
+  return s;
+}
+
+const SPECS: Omit<TokenMeta, "issuer">[] = [
+  { symbol: "BLUE", name: "Blue", about: "Blue on the XRP Ledger. Price, market cap, and liquidity come from the XRP pool.", priceUsd: 0, change24h: 0, mcapUsd: 0, volume24hUsd: 0, liquidityUsd: 0, holders: 0, supply: 0, wallets24: 0, ageHours: -1, verified: false, major: false },
+];
+
+export const TOKENS: TokenMeta[] = SPECS.map((t) =>
+  t.symbol === "BLUE"
+    ? { ...t, issuer: "r4RyVdi2HTRM255khUszqnCNDA7CpfpexV", currency: "424C554500000000000000000000000000000000", live: true }
+    : { ...t, issuer: rAddress(hash(`${t.symbol}-issuer`)) },
+);
+
+export const MAINNET: TokenMeta[] = [
+  {
+    symbol: "BCHAMP",
+    name: "Bear Champ",
+    about: "Mainnet token. A buy or sell is a real offer in your wallet.",
+    priceUsd: 0,
+    change24h: 0,
+    mcapUsd: 0,
+    volume24hUsd: 0,
+    liquidityUsd: 0,
+    holders: 0,
+    supply: 0,
+    wallets24: 40,
+    ageHours: 3000,
+    verified: false,
+    major: false,
+    issuer: "rhYhn7s6z4HAfuJm7ehuSE7wxepRoUPwpi",
+    currency: "424348414D500000000000000000000000000000",
+    live: true,
+  },
+];
+
+const LIVE: TokenMeta[] = [];
+const FOUND: TokenMeta[] = [];
+
+export function allTokens() {
+  return listed();
+}
+
+function listed() {
+  return [...FOUND, ...MAINNET, ...TOKENS.filter((token) => token.live), ...LIVE].filter((token) => token.live);
+}
+
+export function registerLiveToken(input: { code: string; currency: string; issuer: string; launch: boolean; quiet?: boolean }) {
+  const prior = listed().find((token) => token.currency === input.currency && token.issuer === input.issuer);
+  if (prior) {
+    if (input.launch && prior.born == null) {
+      prior.born = Date.now();
+      prior.ageHours = 0;
+      prior.about = "New pool on mainnet. Buy and sell sign in Joey. Tokens a holder cannot sell are not listed.";
+      publish();
+    }
+    return prior;
+  }
+  let symbol = input.code.replace(/[^A-Za-z0-9]/g, "").slice(0, 12).toUpperCase() || "TOKEN";
+  const taken = META.get(symbol);
+  if (taken && !taken.live && !taken.currency) {
+    META.delete(symbol);
+    delete quotes[symbol];
+  } else if (META.has(symbol)) {
+    symbol = `${symbol.slice(0, 8)}-${input.issuer.slice(1, 5).toUpperCase()}`;
+  }
+  while (META.has(symbol)) symbol = `${symbol.slice(0, 11)}${FOUND.length % 10}`;
+  const token: TokenMeta = {
+    symbol,
+    name: input.code,
+    about: input.launch
+      ? "Just issued on mainnet. Buy and sell sign in Joey. Tokens a holder cannot sell are not listed."
+      : "Mainnet token. Buy and sell sign in Joey against the live book and the XRP pool.",
+    priceUsd: 0.000001,
+    change24h: 0,
+    mcapUsd: 0,
+    volume24hUsd: 0,
+    liquidityUsd: 0,
+    holders: 0,
+    supply: 0,
+    wallets24: input.launch ? 1 : 30,
+    ageHours: input.launch ? 0 : -1,
+    born: input.launch ? Date.now() : undefined,
+    verified: false,
+    major: false,
+    issuer: input.issuer,
+    currency: input.currency,
+    live: true,
+  };
+  FOUND.unshift(token);
+  if (FOUND.length > 260) {
+    const dropped = FOUND.pop();
+    if (dropped && dropped !== token) META.delete(dropped.symbol);
+  }
+  META.set(symbol, token);
+  quotes[symbol] = { priceUsd: token.priceUsd, change24h: 0, volume24hUsd: 0 };
+  open24.set(symbol, token.priceUsd);
+  candles.set(symbol, [{ t: Date.now(), o: token.priceUsd, h: token.priceUsd, l: token.priceUsd, c: token.priceUsd }]);
+  if (!input.quiet) publish();
+  return token;
+}
+
+export const TRADERS: Trader[] = [];
+
+export const POSTS: Post[] = [];
+
+const META = new Map(TOKENS.map((t) => [t.symbol, t]));
+for (const t of MAINNET) META.set(t.symbol, t);
+
+export type LiveQuote = {
+  code: string;
+  name: string;
+  currency: string;
+  issuer: string;
+  priceUsd: number;
+  change24h: number;
+  change1h?: number;
+  mcapUsd: number;
+  liquidityUsd: number;
+  volume24hUsd: number;
+  holders: number;
+  supply: number;
+  verified: boolean;
+  major: boolean;
+  ageHours: number;
+  website?: string;
+  twitter?: string;
+  md5?: string;
+};
+
+type Quote = { priceUsd: number; change24h: number; change1h?: number; volume24hUsd: number; mcapUsd?: number; liquidityUsd?: number };
+type Snap = {
+  version: number;
+  xrpUsd: number;
+  quotes: Record<string, Quote>;
+  tape: TapeRow[];
+  quotedAt: number;
+};
+
+const candles = new Map<string, Candle[]>();
+const open24 = new Map<string, number>();
+const rng = mulberry32(0x0a27e);
+
+function buildCandles(symbol: string, price: number) {
+  const rnd = mulberry32(hash(symbol) + 17);
+  const step = 15 * 60 * 1000;
+  const n = 15 * 24 * 4;
+  const end = 1_767_220_000_000;
+  let t = end - step * (n - 1);
+  let p = price;
+  const out: Candle[] = [];
+  for (let i = 0; i < n; i++) {
+    const drift = (rnd() - 0.48) * 0.018;
+    const o = p;
+    const c = Math.max(1e-12, p * (1 + drift));
+    const h = Math.max(o, c) * (1 + rnd() * 0.004);
+    const l = Math.min(o, c) * (1 - rnd() * 0.004);
+    out.push({ t, o, h, l, c });
+    p = c;
+    t += step;
+  }
+  const scale = price / p;
+  for (const c of out) {
+    c.o *= scale;
+    c.h *= scale;
+    c.l *= scale;
+    c.c *= scale;
+  }
+  const last = out[out.length - 1];
+  if (last) {
+    last.c = price;
+    last.h = Math.max(last.h, price);
+    last.l = Math.min(last.l, price);
+  }
+  return out;
+}
+
+const quotes: Record<string, Quote> = {};
+for (const t of [...MAINNET, ...TOKENS]) {
+  quotes[t.symbol] = { priceUsd: t.priceUsd, change24h: t.change24h, volume24hUsd: t.volume24hUsd };
+  if (t.priceUsd > 0) open24.set(t.symbol, t.priceUsd / (1 + t.change24h / 100));
+}
+
+let xrpUsd = 2.184;
+let xrpOpen = xrpUsd / 1.012;
+let xrpPro24h: number | null = null;
+let quotesLive = false;
+let quotedAt = 0;

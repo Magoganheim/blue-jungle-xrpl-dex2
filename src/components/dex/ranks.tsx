@@ -9,12 +9,13 @@ export function RanksPage() {
   const follows = useDesk((s) => s.follows);
   const toggle = useDesk((s) => s.toggleFollow);
   const wallet = useDesk((s) => s.wallet);
+  const linked = useDesk((s) => s.linked);
   const holdings = useDesk((s) => s.holdings);
   const fills = useDesk((s) => s.fills);
   const snap = useMarket();
 
   let you: { pnl: number; volume: number } | null = null;
-  if (wallet && fills.length) {
+  if (wallet && !linked && fills.length) {
     let tokenXrp = 0;
     for (const [symbol, h] of Object.entries(holdings)) {
       const q = snap.quotes[symbol];

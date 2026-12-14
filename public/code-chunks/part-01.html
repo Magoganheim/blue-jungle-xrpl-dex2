@@ -1,0 +1,1000 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>XRPL Jungle Dex</title>
+</head>
+<body>
+<section data-file="src/components/dex/any-token.tsx">
+<h2>src/components/dex/any-token.tsx</h2>
+<pre><code>import { Link, useNavigate } from "@tanstack/react-router";
+import { useState } from "react";
+import { toast } from "sonner";
+import { BananaMark } from "@/components/dex/banana";
+import { Button } from "@/components/ui/button";
+import { useDiscover } from "@/lib/discover";
+import { shortAddr, tokenAge } from "@/lib/format";
+import { findIssued } from "@/lib/ledger";
+import { allTokens, registerLiveToken, useMarket } from "@/lib/market";
+
+type Hit = { symbol: string; code: string; issuer: string; currency?: string };
+
+export function AnyToken() {
+  const navigate = useNavigate();
+  const { hidden, launches } = useDiscover();
+  const version = useMarket().version;
+  const [ticker, setTicker] = useState("");
+  const [issuer, setIssuer] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [hits, setHits] = useState<Hit[]>([]);
+
+  async function openHit(hit: Hit) {
+    if (hit.currency) {
+      const token = registerLiveToken({ code: hit.code, currency: hit.currency, issuer: hit.issuer, launch: false });
+      await navigate({ to: "/token/$symbol", params: { symbol: token.symbol } });
+      return;
+    }
+    await navigate({ to: "/token/$symbol", params: { symbol: hit.symbol } });
+  }
+
+  async function search() {
+    const query = ticker.trim();
+    const who = issuer.trim();
+    if (!query && !who) return;
+    setBusy(true);
+    try {
+      const q = query.toLowerCase();
+      const local = allTokens().filter((token) => {
+        if (!token.issuer) return false;
+        if (who && token.issuer !== who) return false;
+        if (!q) return true;
+        const symbol = token.symbol.toLowerCase();
+        const name = token.name.toLowerCase();
+        return symbol === q || name === q || symbol.startsWith(q);
+      });
+      const exact = local.filter((token) => !q || token.symbol.toLowerCase() === q || token.name.toLowerCase() === q);
+      const shown = (exact.length ? exact : local).slice(0, 8);
+      if (shown.length) {
+        setHits(shown.map((token) => ({ symbol: token.symbol, code: token.symbol, issuer: token.issuer })));
+        return;
+      }
+      if (!who) {
+        setHits([]);
+        toast.error("No board token uses that ticker. Add the issuer address.");
+        return;
+      }
+      const res = await findIssued({ data: { ticker: query, issuer: who } });
+      if (!res.ok) {
+        setHits([]);
+        toast.error(res.reason);
+        return;
+      }
+      const next = res.tokens.map((token) => ({
+        symbol: token.code,
+        code: token.code,
+        issuer: token.issuer,
+        currency: token.currency,
+      }));
+      setHits(next);
+      if (next.length === 1 && next[0].currency) {
+        const token = registerLiveToken({ code: next[0].code, currency: next[0].currency, issuer: next[0].issuer, launch: false });
+        if (res.tokens[0]?.warning) toast.error(res.tokens[0].warning);
+        await navigate({ to: "/token/$symbol", params: { symbol: token.symbol } });
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "That token cannot be opened.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  void version;
+
+  return (
+    <section className="mt-4 border border-line bg-paper p-3 sm:p-4">
+      <h2 className="text-sm font-semibold">Search a ticker or CA</h2>
+      <p className="mt-1 text-xs text-mist">
+        Ticker, issuer, or both.
+        {hidden > 0 ? ` ${hidden} hidden.` : ""} {launches > 0 ? ` ${launches} new launch${launches === 1 ? "" : "es"}.` : ""}
+      </p>
+      <form
+        className="mt-3 grid gap-2 sm:grid-cols-[8rem_1fr_auto]"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void search();
+        }}
+      >
+        <input
+          value={ticker}
+          onChange={(e) => setTicker(e.target.value)}
+          placeholder="ticker"
+          aria-label="ticker"
+          className="h-10 border border-line bg-canvas px-3 text-sm outline-none focus:border-azure"
+        />
+        <input
+          value={issuer}
+          onChange={(e) => setIssuer(e.target.value.trim())}
+          placeholder="Issuer Address"
+          aria-label="Issuer Address"
+          className="num h-10 border border-line bg-canvas px-3 text-sm outline-none focus:border-azure"
+        />
+        <Button type="submit" disabled={busy || (!ticker.trim() && !issuer.trim())}>
+          {busy ? "Searching…" : "Search"}
+        </Button>
+      </form>
+      {hits.length > 0 ? (
+        <ul className="mt-3 divide-y divide-line border-t border-line">
+          {hits.map((hit) => (
+            <li key={`${hit.symbol}:${hit.issuer}`}>
+              <button type="button" onClick={() => void openHit(hit)} className="flex w-full items-center gap-2 py-2 text-left text-sm">
+                <BananaMark issuer={hit.issuer} />
+                <span className="font-semibold">{hit.symbol}</span>
+                <TokenAge symbol={hit.symbol} issuer={hit.issuer} />
+                <span className="num truncate text-xs text-mist">{shortAddr(hit.issuer)}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <FreshLaunches />
+    </section>
+  );
+}
+
+function TokenAge({ symbol, issuer }: { symbol: string; issuer: string }) {
+  const version = useMarket().version;
+  void version;
+  const token = allTokens().find((item) => item.symbol === symbol && item.issuer === issuer);
+  const age = token ? tokenAge(token) : "";
+  if (!age) return null;
+  return <span className="text-2xs font-medium text-mist">{age}</span>;
+}
+
+function FreshLaunches() {
+  const version = useMarket().version;
+  const rows = allTokens()
+    .filter((token) => token.live && token.born != null && Date.now() - token.born < 24 * 60 * 60 * 1000)
+    .sort((a, b) => (b.born ?? 0) - (a.born ?? 0))
+    .slice(0, 8);
+  void version;
+  if (!rows.length) {
+    return <p className="mt-3 text-xs text-mist">Watching the ledger. A new token from the last 24 hours shows up here as soon as it is issued.</p>;
+  }
+  return (
+    <ul className="mt-3 divide-y divide-line border-t border-line">
+      {rows.map((token) => (
+        <li key={token.symbol}>
+          <Link to="/token/$symbol" params={{ symbol: token.symbol }} className="flex items-center gap-2 py-2 text-sm">
+            <BananaMark issuer={token.issuer} />
+            <span className="font-semibold">{token.symbol}</span>
+            {tokenAge(token) ? <span className="text-2xs font-medium text-mist">{tokenAge(token)}</span> : null}
+            <span className="num truncate text-xs text-mist">{shortAddr(token.issuer)}</span>
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}</code></pre>
+</section>
+<section data-file="src/components/dex/banana.tsx">
+<h2>src/components/dex/banana.tsx</h2>
+<pre><code>import { useState } from "react";
+import { Modal } from "@/components/dex/bits";
+import { useBanana } from "@/lib/banana";
+import { shortAddr } from "@/lib/format";
+
+const JEET = "Jeet Detected, would you trust a cobra chicken?";
+
+export function BananaMark({ issuer }: { issuer: string }) {
+  const report = useBanana(issuer);
+  const [open, setOpen] = useState(false);
+  if (!report?.flagged) return null;
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)} className="shrink-0" aria-label={JEET} title={JEET}>
+        <img src="/cobra-chicken.png" alt="" className="size-9 rounded-sm border border-line bg-ice object-contain" />
+      </button>
+      <Modal open={open} title={JEET} onClose={() => setOpen(false)}>
+        <img src="/cobra-chicken.png" alt="" className="h-44 w-full object-cover object-top" />
+        <p className="mt-3 text-sm font-semibold text-ink">{JEET}</p>
+        <ul className="mt-3 space-y-2 text-sm text-mist">
+          {report.reasons.map((reason) => (
+            <li key={reason}>{reason}</li>
+          ))}
+        </ul>
+        {report.links.length > 0 && (
+          <ul className="mt-4 divide-y divide-line border border-line">
+            {report.links.map((link) => (
+              <li key={link.currency} className="px-3 py-2 text-sm">
+                <span className="font-semibold text-ink">{link.code}</span>
+                <span className="num block text-xs text-faint">{shortAddr(link.issuer)}</span>
+                <span className="block text-xs text-mist">{link.why}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Modal>
+    </>
+  );
+}</code></pre>
+</section>
+<section data-file="src/components/dex/bits.tsx">
+<h2>src/components/dex/bits.tsx</h2>
+<pre><code>import { BadgeCheck, Star } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { cn } from "@/lib/cn";
+import { useDesk } from "@/lib/desk";
+import { clampSlipPct } from "@/lib/fees";
+import { agoLabel, formatPct, formatUsd, pctClass, shortAddr } from "@/lib/format";
+import { getMeta, useMarket } from "@/lib/market";
+import { previewPathPrefix } from "@/lib/preview-path-prefix";
+
+export function Mark({ className }: { className?: string }) {
+  return (
+    <img
+      src="/logo.png?v=bluey"
+      alt="Bluey Baboon"
+      className={cn("size-11 shrink-0 rounded-sm object-cover object-top", className)}
+    />
+  );
+}
+
+export function Wordmark() {
+  return <span className="text-sm font-semibold leading-tight tracking-tight">XRPL Jungle Dex</span>;
+}
+
+const SLIP_PRESETS = [0.5, 1, 2, 5] as const;
+
+export function SlipControl({ pct, onChange }: { pct: number; onChange: (pct: number) => void }) {
+  const [draft, setDraft] = useState("");
+  const custom = draft !== "";
+  return (
+    <div className="mt-3">
+      <div className="flex items-center justify-between text-xs text-mist">
+        <span>Max slippage</span>
+        <span className="num font-semibold text-ink">{formatSlip(pct)}%</span>
+      </div>
+      <div className="mt-2 flex gap-2">
+        {SLIP_PRESETS.map((n) => (
+          <button
+            key={n}
+            type="button"
+            onClick={() => {
+              setDraft("");
+              onChange(n);
+            }}
+            className={cn("h-8 flex-1 rounded-full text-xs font-semibold", !custom && pct === n ? "bg-azure text-canvas" : "bg-ice text-azure")}
+          >
+            {n}%
+          </button>
+        ))}
+        <input
+          inputMode="decimal"
+          aria-label="Custom slippage percent"
+          value={draft}
+          placeholder="Custom"
+          onChange={(e) => {
+            const next = e.target.value.replace(/[^0-9.]/g, "");
+            const clean = next.split(".").length > 2 ? draft : next;
+            setDraft(clean);
+            const n = Number(clean);
+            if (clean !== "" && clean !== "." && Number.isFinite(n) && n > 0) onChange(clampSlipPct(n));
+          }}
+          onBlur={() => {
+            if (!draft || draft === ".") {
+              setDraft("");
+              return;
+            }
+            const n = clampSlipPct(Number(draft));
+            onChange(n);
+            setDraft((SLIP_PRESETS as readonly number[]).includes(n) ? "" : String(n));
+          }}
+          className="num h-8 w-16 shrink-0 rounded-full border border-line bg-canvas px-2 text-center text-xs outline-none focus:border-azure"
+        />
+      </div>
+    </div>
+  );
+}
+
+function formatSlip(pct: number) {
+  const n = clampSlipPct(pct);
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+
+export function tokenIconSrc(issuer: string, currency: string) {
+  const hex = currencyHex(currency);
+  if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(issuer) || !hex) return "";
+  const path = `/icon/${issuer}/${hex}`;
+  if (typeof window === "undefined") return path;
+  const prefix = previewPathPrefix(window.location.hostname, window.location.pathname);
+  return prefix ? `${prefix}${path}` : path;
+}
+
+function currencyHex(code: string) {
+  const text = code.trim().toUpperCase();
+  if (/^[A-F0-9]{40}$/.test(text)) return text;
+  if (!/^[A-Z0-9]{3}$/.test(text)) return "";
+  return Array.from(text)
+    .map((char) => char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"))
+    .join("")
+    .padEnd(40, "0");
+}
+
+export function TokenMark({ symbol, className }: { symbol: string; className?: string }) {
+  useMarket();
+  const meta = getMeta(symbol);
+  const src = meta?.issuer && meta.currency ? tokenIconSrc(meta.issuer, meta.currency) : "";
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [symbol, src]);
+  return (
+    <span
+      className={cn(
+        "relative grid size-9 shrink-0 place-items-center overflow-hidden rounded-sm border border-line bg-ice text-2xs font-semibold text-azure",
+        className,
+      )}
+    >
+      {symbol.slice(0, 2)}
+      {src && !failed ? (
+        <img
+          src={src}
+          alt=""
+          referrerPolicy="no-referrer"
+          className="absolute inset-0 size-full object-cover"
+          onError={() => setFailed(true)}
+        />
+      ) : null}
+    </span>
+  );
+}
+
+export function Avatar({ handle, className }: { handle: string; className?: string }) {
+  return (
+    <span
+      className={cn(
+        "grid size-9 shrink-0 place-items-center rounded-sm border border-line bg-ice text-2xs font-semibold text-ink",
+        className,
+      )}
+    >
+      {handle.slice(0, 1).toUpperCase()}
+    </span>
+  );
+}
+
+export function Verified() {
+  return <BadgeCheck className="size-4 shrink-0 text-azure" aria-label="Verified" />;
+}
+
+export function Usd({ n, className, blur }: { n: number; className?: string; blur?: boolean }) {
+  const hidden = useDesk((s) => s.blur);
+  if (blur ?? hidden) return <span className={cn("num text-mist", className)}>••••</span>;
+  return <span className={cn("num", className)}>{formatUsd(n)}</span>;
+}
+
+export function Pct({ n, className }: { n: number; className?: string }) {
+  return <span className={cn("num", pctClass(n), className)}>{formatPct(n)}</span>;
+}
+
+export function Ago({ ts }: { ts: number }) {
+  const [now, setNow] = useState<number | null>(null);
+  useEffect(() => {
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 15000);
+    return () => window.clearInterval(id);
+  }, []);
+  return <span>{now == null ? "—" : agoLabel(ts, now)}</span>;
+}
+
+export function WatchButton({ symbol, className }: { symbol: string; className?: string }) {
+  const on = useDesk((s) => s.watch.includes(symbol));
+  const toggle = useDesk((s) => s.toggleWatch);
+  return (
+    <button
+      type="button"
+      aria-pressed={on}
+      aria-label={on ? `Remove ${symbol} from watchlist` : `Add ${symbol} to watchlist`}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        toggle(symbol);
+      }}
+      className={cn(
+        "grid size-11 place-items-center rounded-full text-faint hover:bg-ice hover:text-azure",
+        on && "text-azure",
+        className,
+      )}
+    >
+      <Star className="size-4" fill={on ? "currentColor" : "none"} />
+    </button>
+  );
+}
+
+export function Modal({
+  open,
+  title,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
+      <button type="button" aria-label="Close" className="absolute inset-0 bg-navy/40" onClick={onClose} />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className="relative max-h-[88vh] w-full max-w-md overflow-y-auto rounded-t-3xl bg-paper p-5 shadow-xl sm:rounded-3xl"
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
+
+export function Addr({ address }: { address: string }) {
+  return <span className="num text-mist">{shortAddr(address)}</span>;
+}
+</code></pre>
+</section>
+<section data-file="src/components/dex/chart.tsx">
+<h2>src/components/dex/chart.tsx</h2>
+<pre><code>import { useState } from "react";
+import { formatUsd } from "@/lib/format";
+import type { LiveCandle } from "@/lib/prints";
+
+export function Sparkline({ prices }: { prices: number[] }) {
+  if (prices.length < 2) return null;
+  const w = 68;
+  const h = 26;
+  const min = Math.min(...prices);
+  const max = Math.max(...prices);
+  const span = max - min || Math.abs(max) * 0.02 || 1;
+  const step = w / (prices.length - 1);
+  const up = (prices[prices.length - 1] ?? 0) >= (prices[0] ?? 0);
+  const d = prices
+    .map((price, index) => {
+      const x = index * step;
+      const y = 2 + ((max - price) / span) * (h - 4);
+      return `${index === 0 ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
+    })
+    .join(" ");
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="shrink-0" aria-hidden>
+      <path d={d} fill="none" stroke={up ? "var(--color-up)" : "var(--color-down)"} strokeWidth="1.6" strokeLinejoin="round" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function CandleChart({ candles }: { candles: LiveCandle[] }) {
+  const [hover, setHover] = useState<number | null>(null);
+  if (candles.length === 0) return null;
+  const w = 720;
+  const h = 248;
+  const padR = 100;
+  const padT = 32;
+  const padB = 18;
+  const plotW = w - padR;
+  const plotH = h - padT - padB;
+  let max = Math.max(...candles.map((c) => c.h));
+  let min = Math.min(...candles.map((c) => c.l));
+  if (!(max > min)) {
+    max += Math.abs(max) * 0.002 || 0.000001;
+    min -= Math.abs(min) * 0.002 || 0.000001;
+  }
+  const span = max - min;
+  const slot = plotW / candles.length;
+  const y = (price: number) => padT + ((max - price) / span) * plotH;
+  const focus = hover != null ? candles[hover] : candles[candles.length - 1];
+  const ticks = [max, min + span * 0.5, min];
+  return (
+    <div className="relative">
+      {focus && (
+        <div className="pointer-events-none absolute left-1 top-0 z-10 flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-mist">
+          <span className="num text-ink">{formatUsd(focus.c)}</span>
+          <span>O {formatUsd(focus.o)}</span>
+          <span className="text-up">H {formatUsd(focus.h)}</span>
+          <span className="text-down">L {formatUsd(focus.l)}</span>
+          <span>{stamp(focus.t)}</span>
+        </div>
+      )}
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        className="h-64 w-full"
+        role="img"
+        aria-label="Live price candles"
+        onPointerLeave={() => setHover(null)}
+        onPointerMove={(event) => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          const x = ((event.clientX - rect.left) / rect.width) * w;
+          const index = Math.min(candles.length - 1, Math.max(0, Math.floor(x / slot)));
+          setHover(index);
+        }}
+      >
+        {ticks.map((tick) => (
+          <g key={tick}>
+            <line x1={0} x2={plotW} y1={y(tick)} y2={y(tick)} stroke="var(--color-line)" strokeWidth="1" />
+            <text x={plotW + 8} y={y(tick) + 3} fill="var(--color-faint)" fontSize="11" fontFamily="IBM Plex Mono, ui-monospace">
+              {formatUsd(tick)}
+            </text>
+          </g>
+        ))}
+        {candles.map((candle, index) => {
+          const up = candle.c >= candle.o;
+          const color = up ? "var(--color-up)" : "var(--color-down)";
+          const cx = index * slot + slot / 2;
+          const body = Math.max(1.2, Math.abs(y(candle.o) - y(candle.c)));
+          const top = y(Math.max(candle.o, candle.c));
+          const active = hover === index;
+          return (
+            <g key={candle.t}>
+              {active && <rect x={index * slot} y={padT} width={slot} height={plotH} fill="var(--color-ice)" />}
+              <line x1={cx} x2={cx} y1={y(candle.h)} y2={y(candle.l)} stroke={color} strokeWidth="1.25" />
+              <rect x={cx - Math.max(1.1, slot * 0.32)} y={top} width={Math.max(2.2, slot * 0.64)} height={body} fill={color} />
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function stamp(ts: number) {
+  return new Date(ts).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+</code></pre>
+</section>
+<section data-file="src/components/dex/feed.tsx">
+<h2>src/components/dex/feed.tsx</h2>
+<pre><code>import { Link } from "@tanstack/react-router";
+import { MessageCircle } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Avatar } from "@/components/dex/bits";
+import { cn } from "@/lib/cn";
+import { useDesk } from "@/lib/desk";
+import { POSTS, TRADERS, type Post } from "@/lib/market";
+
+export function postsFor(filter?: { symbol?: string; handle?: string; kind?: Post["kind"] | "all" }) {
+  return POSTS.filter((p) => {
+    if (filter?.symbol && p.symbol !== filter.symbol) return false;
+    if (filter?.handle && p.handle !== filter.handle) return false;
+    if (filter?.kind && filter.kind !== "all" && p.kind !== filter.kind) return false;
+    return true;
+  });
+}
+
+export function FeedList({ posts, empty }: { posts: Post[]; empty: string }) {
+  if (!posts.length) return <p className="px-1 py-8 text-sm text-mist">{empty}</p>;
+  return (
+    <ul className="divide-y divide-line">
+      {posts.map((p) => (
+        <li key={p.id}>
+          <FeedItem post={p} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function FeedItem({ post }: { post: Post }) {
+  const trader = TRADERS.find((t) => t.handle === post.handle);
+  const liked = useDesk((s) => s.likes.includes(post.id));
+  const toggleLike = useDesk((s) => s.toggleLike);
+  const allReplies = useDesk((s) => s.replies);
+  const replies = useMemo(() => allReplies.filter((r) => r.postId === post.id), [allReplies, post.id]);
+  const addReply = useDesk((s) => s.addReply);
+  const wallet = useDesk((s) => s.wallet);
+  const setSignIn = useDesk((s) => s.setSignIn);
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState("");
+
+  return (
+    <article className="py-4">
+      <div className="flex gap-3">
+        <Link to="/u/$handle" params={{ handle: post.handle }} aria-label={trader?.name ?? post.handle}>
+          <Avatar handle={post.handle} />
+        </Link>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <Link to="/u/$handle" params={{ handle: post.handle }} className="font-semibold hover:text-azure">
+              {trader?.name ?? post.handle}
+            </Link>
+            <span className="text-sm text-mist">@{post.handle}</span>
+            <span className="text-sm text-faint">{post.ago}</span>
+          </div>
+          {post.symbol && post.side && (
+            <p className="mt-1 text-sm">
+              <span className={post.side === "buy" ? "font-semibold text-azure" : "font-semibold text-down"}>
+                {post.side === "buy" ? "Bought" : "Sold"}
+              </span>{" "}
+              <Link to="/token/$symbol" params={{ symbol: post.symbol }} className="font-semibold hover:text-azure">
+                {post.symbol}
+              </Link>
+            </p>
+          )}
+          <p className="mt-1 text-sm leading-relaxed">{post.text}</p>
+          <div className="mt-2 flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setOpen((v) => !v)}
+              className="inline-flex h-9 items-center gap-1 rounded-full px-2 text-sm text-mist hover:bg-ice hover:text-ink"
+            >
+              <MessageCircle className="size-4" />
+              <span className="num">{post.comments + replies.length}</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={liked}
+              onClick={() => toggleLike(post.id)}
+              className={cn(
+                "inline-flex h-9 items-center gap-1 rounded-full px-2 text-sm text-mist hover:bg-ice hover:text-ink",
+                liked && "text-azure",
+              )}
+            >
+              <span aria-hidden="true">{liked ? "▲" : "△"}</span>
+              <span className="num">{post.likes + (liked ? 1 : 0)}</span>
+            </button>
+          </div>
+          {open && (
+            <div className="mt-2 rounded-2xl bg-canvas p-3">
+              {replies.length === 0 && <p className="text-xs text-mist">No replies yet.</p>}
+              <ul className="space-y-2">
+                {replies.map((r) => (
+                  <li key={r.id} className="text-sm">
+                    <span className="font-semibold">You</span> <span className="text-mist">{r.text}</span>
+                  </li>
+                ))}
+              </ul>
+              {wallet ? (
+                <form
+                  className="mt-2 flex gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    addReply(post.id, text);
+                    setText("");
+                  }}
+                >
+                  <input
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    placeholder="Reply"
+                    maxLength={280}
+                    className="h-11 min-w-0 flex-1 rounded-full border border-line bg-paper px-3 text-base outline-none focus:border-azure"
+                  />
+                  <Button type="submit" size="sm" disabled={!text.trim()}>
+                    Reply
+                  </Button>
+                </form>
+              ) : (
+                <button type="button" onClick={() => setSignIn(true)} className="mt-2 text-sm font-semibold text-azure">
+                  Sign in to reply
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+}
+</code></pre>
+</section>
+<section data-file="src/components/dex/launches.tsx">
+<h2>src/components/dex/launches.tsx</h2>
+<pre><code>import { Link } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
+import { toast } from "sonner";
+import { Modal, SlipControl, TokenMark } from "@/components/dex/bits";
+import { BananaMark } from "@/components/dex/banana";
+import { Button } from "@/components/ui/button";
+import { screenIssuer, useBanana } from "@/lib/banana";
+import { cn } from "@/lib/cn";
+import { useDesk } from "@/lib/desk";
+import { deskFeeXrp, FEE_DEST, slipCap, slipKeep } from "@/lib/fees";
+import { formatCompactUsd, formatXrp, shortAddr } from "@/lib/format";
+import { findSwap, liveMarket, tradeSettled } from "@/lib/ledger";
+import { useLaunchFeed, type LaunchEvent } from "@/lib/launch-feed";
+import { allTokens, useMarket } from "@/lib/market";
+import { refreshHoldings } from "@/lib/wallet-assets";
+import { submitConnectedList, walletName } from "@/lib/wallets";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const CLIPS = [5, 25, 100] as const;
+const IOC = 0x00020000;
+const NO_RIPPLE = 0x00020000;
+const JEET = "Jeet Detected, would you trust a cobra chicken?";
+
+export function LaunchWatch() {
+  const on = useDesk((s) => s.launchWatch);
+  const setOn = useDesk((s) => s.setLaunchWatch);
+  const hydrated = useDesk((s) => s.hydrated);
+  useMarket();
+  const feed = useLaunchFeed();
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const fresh = launchRows(feed, now);
+  const watchKey = fresh.map((token) => token.issuer).join(",");
+
+  useEffect(() => {
+    if (!on) return;
+    for (const issuer of watchKey.split(",")) screenIssuer(issuer);
+  }, [on, watchKey]);
+
+  return (
+    <section className="mt-4 border border-line bg-paper">
+      <div className="flex items-start gap-3 px-3 py-3 sm:px-4">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label={on ? "Turn off launch watch" : "Turn on launch watch"}
+          disabled={!hydrated}
+          onClick={() => setOn(!on)}
+          className="mt-0.5 flex h-11 shrink-0 items-center"
+        >
+          <span className={cn("relative h-6 w-11 border", on ? "border-azure bg-azure" : "border-line bg-canvas")}>
+            <span
+              className={cn(
+                "absolute top-0.5 size-5 bg-ink transition-transform duration-150",
+                on ? "translate-x-5" : "translate-x-0.5",
+              )}
+            />
+          </span>
+        </button>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold">Launch watch</h2>
+            {on && (
+              <span className="inline-flex items-center gap-1.5 text-2xs font-medium tracking-brand text-azure">
+                <span className="live-dot inline-block size-1.5 bg-azure" />
+                LIVE
+              </span>
+            )}
+          </div>
+          <p className="mt-1 text-sm text-mist">
+            {on
+              ? "On. Only the last 24 hours. A new LP or a new issuer address shows up here as soon as the ledger records it. Buy is your tap, not the desk's."
+              : "Alerts are off. New LPs and new issuer addresses from the last 24 hours still list here. Turn this on for a notice."}
+          </p>
+        </div>
+      </div>
+      <ul className="border-t border-line">
+        {fresh.length === 0 ? (
+          <li className="px-4 py-6 text-sm text-mist">No new LPs or issuers in the last 24 hours. The next one shows up here.</li>
+        ) : (
+          fresh.map((token) => {
+            return <LaunchRow key={`${token.kind}:${token.currency}:${token.issuer}`} token={token} now={now} />;
+          })
+        )}
+      </ul>
+    </section>
+  );
+}
+
+function LaunchRow({ token, now }: { token: LaunchRowModel; now: number }) {
+  const [open, setOpen] = useState(false);
+  const age = Math.max(0, now - token.born);
+  const body = (
+    <>
+      <TokenMark symbol={token.symbol} />
+      <BananaMark issuer={token.issuer} />
+      <span className="min-w-0">
+        <span className="flex items-center gap-1.5">
+          <span className="truncate font-semibold">{token.symbol === "NEW" ? shortAddr(token.issuer) : token.symbol}</span>
+          <span className="shrink-0 text-2xs font-medium tracking-brand text-azure">{token.kind === "lp" ? "LP" : token.kind === "issuer" ? "ISSUER" : "NEW"}</span>
+          <span className="shrink-0 text-2xs font-medium text-up">{issuedLabel(age)}</span>
+        </span>
+        <span className="num block truncate text-2xs text-mist">
+          {shortAddr(token.issuer)}
+          {token.liquidityUsd > 0 ? ` · liq ${formatCompactUsd(token.liquidityUsd)}` : ""}
+        </span>
+      </span>
+    </>
+  );
+  return (
+    <li className="border-b border-line last:border-b-0">
+      <div className="flex items-center gap-3 px-3 py-3 sm:px-4">
+        {token.currency ? (
+          <Link to="/token/$symbol" params={{ symbol: token.symbol }} className="flex min-w-0 flex-1 items-center gap-2">
+            {body}
+          </Link>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-2">{body}</div>
+        )}
+        {token.currency ? (
+          <Button className="shrink-0" onClick={() => setOpen(true)}>
+            Buy
+          </Button>
+        ) : null}
+      </div>
+      {token.currency ? <BuyNow open={open} token={token} onClose={() => setOpen(false)} /> : null}
+    </li>
+  );
+}
+
+type LaunchRowModel = {
+  kind: "lp" | "issuer" | "new";
+  currency: string;
+  issuer: string;
+  symbol: string;
+  born: number;
+  liquidityUsd: number;
+};
+
+function launchRows(feed: LaunchEvent[], now: number): LaunchRowModel[] {
+  const out = new Map<string, LaunchRowModel>();
+  for (const token of allTokens()) {
+    if (!token.live || token.born == null || now - token.born >= DAY_MS || now < token.born) continue;
+    out.set(`${token.currency ?? ""}:${token.issuer}`, {
+      kind: "new",
+      currency: token.currency ?? "",
+      issuer: token.issuer,
+      symbol: token.symbol,
+      born: token.born,
+      liquidityUsd: token.liquidityUsd,
+    });
+  }
+  for (const row of feed) {
+    if (row.kind !== "lp" && row.kind !== "issuer") continue;
+    if (now - row.born >= DAY_MS || now < row.born) continue;
+    const key = `${row.currency}:${row.issuer}`;
+    const prev = out.get(key);
+    out.set(key, {
+      kind: row.kind,
+      currency: row.currency,
+      issuer: row.issuer,
+      symbol: prev?.symbol && prev.symbol !== "NEW" ? prev.symbol : row.symbol,
+      born: row.born,
+      liquidityUsd: prev?.liquidityUsd ?? 0,
+    });
+  }
+  return [...out.values()].sort((a, b) => b.born - a.born).slice(0, 20);
+}
+
+function BuyNow({ open, token, onClose }: { open: boolean; token: LaunchRowModel; onClose: () => void }) {
+  const linked = useDesk((s) => s.linked);
+  const setSignIn = useDesk((s) => s.setSignIn);
+  const report = useBanana(token.issuer);
+  const [clip, setClip] = useState<(typeof CLIPS)[number]>(25);
+  const [slipPct, setSlipPct] = useState(2);
+  const [busy, setBusy] = useState(false);
+  const fee = deskFeeXrp(clip, "buy");
+
+  async function buy() {
+    if (!linked) {
+      setSignIn(true);
+      return;
+    }
+    if (!token.currency) {
+      toast.error("This token has no currency code yet.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const book = await liveMarket({ data: { currency: token.currency, issuer: token.issuer, account: linked.address } });
+      const px = book.askXrp;
+      if (!(px > 0)) {
+        toast.error("The book has no ask yet.");
+        return;
+      }
+      const lined = book.lines.some((row) => row.currency.toUpperCase() === token.currency!.toUpperCase() && row.issuer === token.issuer);
+      const steps: Array<{ TransactionType: string } & Record<string, unknown>> = [];
+      if (!lined) {
+        steps.push({
+          TransactionType: "TrustSet",
+          Account: linked.address,
+          Flags: NO_RIPPLE,
+          LimitAmount: { currency: token.currency, issuer: token.issuer, value: "1000000000000000" },
+        });
+      }
+      steps.push(await marketBuy(linked.address, token.currency, token.issuer, clip, px, slipPct));
+      if (fee > 0) {
+        steps.push({
+          TransactionType: "Payment",
+          Account: linked.address,
+          Destination: FEE_DEST,
+          Amount: String(Math.round(fee * 1_000_000)),
+        });
+      }
+      const walletNameLabel = walletName(linked.provider);
+      toast(
+        lined
+          ? `Open ${walletNameLabel} and approve the buy${fee > 0 ? " and the desk fee" : ""}.`
+          : `Open ${walletNameLabel} and approve the trust line. There is no desk fee on it.${fee > 0 ? " The buy and desk fee come next." : ""}`,
+      );
+      const hashes = await submitConnectedList(linked.provider, linked.address, steps, {
+        userToken: linked.userToken,
+        appId: linked.appId,
+        topic: linked.topic,
+      });
+      const hash = hashes[lined ? 0 : 1] ?? hashes[0] ?? "";
+      let filled = false;
+      for (let i = 0; i < 8 && !filled; i++) {
+        filled = (await tradeSettled({ data: { hash } })).ok;
+        if (!filled) await new Promise((r) => setTimeout(r, 1500));
+      }
+      if (!filled) {
+        toast.error("The wallet took it, but it is not on the ledger yet. Check the wallet before sending it again.");
+        return;
+      }
+      refreshHoldings();
+      toast.success(fee > 0 ? `Bought ${token.symbol}. The desk fee was a separate payment.` : `Bought ${token.symbol}`);
+      onClose();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The buy was not submitted.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal open={open} title={`Buy ${token.symbol}`} onClose={onClose}>
+      <p className="text-sm text-mist">Market buy on the live book. You still approve it in your wallet. Nothing is sent until you do.</p>
+      {report?.flagged ? <p className="mt-2 text-sm font-semibold text-down">{JEET}</p> : null}
+      <div className="mt-3 grid grid-cols-3 gap-2">
+        {CLIPS.map((n) => (
+          <button
+            key={n}
+            type="button"
+            onClick={() => setClip(n)}
+            className={cn("h-11 border text-sm font-semibold", clip === n ? "border-azure bg-ice text-ink" : "border-line text-mist")}
+          >
+            {n} XRP
+          </button>
+        ))}
+      </div>
+      <SlipControl pct={slipPct} onChange={setSlipPct} />
+      <p className="mt-3 text-sm text-mist">
+        Desk fee {formatXrp(fee, 6)} XRP (0.18%, max 4). Buys under 5 XRP pay none. The buy cancels if the price moves more than {Number.isInteger(slipPct) ? slipPct : slipPct.toFixed(1)}%.
+      </p>
+      <Button className="mt-4 w-full" disabled={busy} onClick={() => void buy()}>
+        {busy ? "Waiting for your wallet…" : linked ? `Buy ${clip} XRP of ${token.symbol}` : "Connect to buy"}
+      </Button>
+    </Modal>
+  );
+}
+
+async function marketBuy(account: string, currency: string, issuer: string, spend: number, px: number, slipPct: number) {
+  const keep = slipKeep(slipPct);
+  const tokens = (spend / px) * keep;
+  const amount = iou(tokens);
+  const found = await findSwap({ data: { from: account, currency, issuer, side: "buy", amount } });
+  const need = typeof found.source === "string" && /^\d+$/.test(found.source) ? Number(found.source) : 0;
+  if (found.paths.length && need > 0 && need <= Math.round(spend * 1_000_000 * slipCap(slipPct))) {
+    return {
+      TransactionType: "Payment" as const,
+      Account: account,
+      Destination: account,
+      Amount: { currency, issuer, value: amount },
+      SendMax: String(Math.round(spend * 1_000_000)),
+      Paths: found.paths,
+    };
+  }
+  return {
+    TransactionType: "OfferCreate" as const,
+    Account: account,
+    Flags: IOC,
+    TakerGets: String(Math.round(spend * 1_000_000)),
+    TakerPays: { currency, issuer, value: amount },
+  };
+}
+
