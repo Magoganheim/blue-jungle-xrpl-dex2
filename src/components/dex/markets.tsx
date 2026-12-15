@@ -9,7 +9,6 @@ import { cn } from "@/lib/cn";
 import { useDesk } from "@/lib/desk";
 import { ageLabel, formatCompactUsd, tokenAge } from "@/lib/format";
 import { allTokens, useMarket, type TokenMeta } from "@/lib/market";
-import { previewPathPrefix } from "@/lib/preview-path-prefix";
 import { useSpark } from "@/lib/prints";
 import { PoolBoard } from "@/components/dex/pools";
 
@@ -107,10 +106,6 @@ export function Markets() {
             <a href="https://xrpl.to" className="text-azure" target="_blank" rel="noreferrer">
               Data by xrpl.to
             </a>
-            {" · "}
-            <a href={projectZipHref()} className="text-azure" download>
-              Download project zip
-            </a>
           </p>
         </div>
         <div className="flex gap-1 overflow-x-auto">
@@ -156,7 +151,7 @@ export function Markets() {
           ))}
         </div>
       )}
-      {(view === "watch" || (view === "board" && chip !== "pools" && chip !== "trending")) && (
+      {(view === "watch" || (view === "board" && chip !== "pools")) && (
         <div className="mt-2 flex gap-1 overflow-x-auto">
           {SORTS.map((s) => (
             <button
@@ -179,8 +174,6 @@ export function Markets() {
         </div>
       ) : view === "board" && chip === "pools" ? (
         <PoolBoard />
-      ) : view === "board" && chip === "trending" ? (
-        <TrendingTape />
       ) : snap.quotedAt === 0 && rows.length === 0 ? (
         <p className="mt-4 border border-line bg-paper px-4 py-10 text-center text-sm text-mist">
           Pulling live market cap, liquidity, and volume…
@@ -211,13 +204,7 @@ export function Markets() {
   );
 }
 
-function projectZipHref() {
-  if (typeof window === "undefined") return "/blue-jungle-xrpl-dex.zip";
-  const prefix = previewPathPrefix(window.location.hostname, window.location.pathname);
-  return `${prefix ?? ""}/blue-jungle-xrpl-dex.zip`;
-}
-
-function TrendingTape() {
+export function TrendingTape() {
   const snap = useMarket();
   const tokens = useMemo(() => {
     return allTokens()
@@ -236,17 +223,17 @@ function TrendingTape() {
       .sort((a, b) => b.volume24hUsd - a.volume24hUsd || b.mcapUsd - a.mcapUsd || b.liquidityUsd - a.liquidityUsd)
       .slice(0, 16);
   }, [snap]);
-  if (!tokens.length) return <p className="mt-4 border border-line bg-paper px-4 py-10 text-center text-sm text-mist">Pulling top trending…</p>;
+  if (!tokens.length) return null;
   let row = tokens;
   while (row.length < 8) row = [...row, ...tokens];
   const loop = [...row, ...row];
   return (
-    <div className="mt-4 flex items-stretch overflow-hidden border border-line bg-paper">
-      <div className="z-10 flex shrink-0 items-center border-r border-line bg-ice px-3 text-xs font-semibold text-azure">
+    <div className="flex h-8 items-stretch overflow-hidden border-t border-line bg-paper">
+      <div className="z-10 flex shrink-0 items-center border-r border-line bg-ice px-2 text-2xs font-semibold text-azure">
         Top trending
       </div>
       <div className="trend-tape min-w-0 flex-1">
-        <div className="trend-track flex w-max">
+        <div className="trend-track flex h-full w-max">
           {loop.map((token, index) => {
             const copy = index >= row.length;
             return (
@@ -256,17 +243,13 @@ function TrendingTape() {
                 params={{ symbol: token.symbol }}
                 tabIndex={copy ? -1 : undefined}
                 aria-hidden={copy || undefined}
-                className="flex w-40 shrink-0 flex-col gap-1.5 border-r border-line px-3 py-3 hover:bg-ice sm:w-48"
+                className="flex shrink-0 items-center gap-1.5 border-r border-line px-2.5 hover:bg-ice"
               >
-                <span className="flex min-w-0 items-center gap-2">
-                  <TokenMark symbol={token.symbol} className="size-8 text-[10px]" />
-                  <span className="truncate text-sm font-semibold">{token.symbol}</span>
-                </span>
-                <Usd n={token.priceUsd} blur={false} className="text-sm" />
-                <span className="flex items-center justify-between gap-2">
-                  <Pct n={token.change24h} className="text-xs" />
-                  <span className="num truncate text-2xs text-faint">{formatCompactUsd(token.volume24hUsd)} 24h</span>
-                </span>
+                <TokenMark symbol={token.symbol} className="size-5 text-[8px]" />
+                <span className="text-xs font-semibold">{token.symbol}</span>
+                <Usd n={token.priceUsd} blur={false} className="text-xs" />
+                <Pct n={token.change24h} className="text-2xs" />
+                <span className="num text-2xs text-faint">{formatCompactUsd(token.volume24hUsd)}</span>
               </Link>
             );
           })}

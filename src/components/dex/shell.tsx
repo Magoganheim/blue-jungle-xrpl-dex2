@@ -3,20 +3,20 @@ import { Eye, EyeOff, ImageIcon, LogOut, Menu, Search, Trophy, Wallet, X, Chevro
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast, Toaster } from "sonner";
 import { Mark, Modal, TokenMark, Wordmark } from "@/components/dex/bits";
-import { Sparkline } from "@/components/dex/chart";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import { FEE, useDesk } from "@/lib/desk";
 import { orderFeeXrp } from "@/lib/fees";
-import { formatCompactUsd, formatPct, formatUsd, formatXrp, pctClass, shortAddr } from "@/lib/format";
+import { formatAmt, formatCompactUsd, formatPct, formatUsd, formatXrp, pctClass, shortAddr } from "@/lib/format";
 import { beginFeePayment, FeePending, finishFeePayment, installJoeyBridge, isJoeyPopup, presentFee, restoreJoey, walletName, type FeeAttempt, type WalletKind, type WalletSession } from "@/lib/wallets";
 import { bootBanana } from "@/lib/banana";
 import { bootDiscover } from "@/lib/discover";
 import { bootLiveBoard, bootTokenFigures, bootTokenPrices } from "@/lib/live-board";
 import { bootProfiles } from "@/lib/profiles";
-import { bootSparks, useSpark } from "@/lib/prints";
+import { bootSparks } from "@/lib/prints";
 import { bootLaunchRisk, armLaunchNotify } from "@/lib/launch-risk";
 import { ConnectPanel } from "@/components/dex/wallet-qr";
+import { TrendingTape } from "@/components/dex/markets";
 import { WalletAssetList } from "@/components/dex/wallet-assets";
 import { useWalletAssets, watchWallet } from "@/lib/wallet-assets";
 import { TRADERS, bootLaunchRadar, getMeta, marketStore, useMarket, xrpChange, allTokens } from "@/lib/market";
@@ -351,6 +351,7 @@ function Header() {
         </div>
       </div>
       <BlueAd />
+      <TrendingTape />
       <AccountSheet open={menu} onClose={() => setMenu(false)} />
     </header>
   );
@@ -358,58 +359,27 @@ function Header() {
 
 function BlueAd() {
   const snap = useMarket();
-  const live = useSpark("BLUE");
   const meta = getMeta("BLUE");
   const quote = snap.quotes.BLUE;
-  const prices = live && live.length > 1 ? live : [];
-  const priceUsd = quote?.priceUsd && quote.priceUsd > 0 ? quote.priceUsd : 0;
-  const priceXrp = snap.xrpUsd > 0 && priceUsd > 0 ? priceUsd / snap.xrpUsd : 0;
   const mcap = quote?.mcapUsd ?? meta?.mcapUsd ?? 0;
-  const liquidity = quote?.liquidityUsd ?? meta?.liquidityUsd ?? 0;
-  const volume = quote?.volume24hUsd ?? meta?.volume24hUsd ?? 0;
+  const change = quote?.change24h ?? meta?.change24h ?? 0;
+  const volumeUsd = quote?.volume24hUsd ?? meta?.volume24hUsd ?? 0;
+  const volumeXrp = snap.xrpUsd > 0 && volumeUsd > 0 ? volumeUsd / snap.xrpUsd : 0;
   return (
     <div className="border-t border-line bg-ice">
-      <div className="mx-auto flex max-w-5xl items-center gap-3 px-3 py-2 sm:px-4">
-        <TokenMark symbol="BLUE" className="size-10 text-xs" />
-        <div className="min-w-0">
-          <p className="text-sm font-semibold">Buy Blue</p>
-          <p className="num truncate text-xs text-ink">{priceUsd > 0 ? `${formatUsd(priceUsd)} · ${formatXrp(priceXrp)} XRP` : "Reading the pool…"}</p>
-          <p className="num truncate text-2xs text-mist">CA r4RyVdi2HTRM255khUszqnCNDA7CpfpexV</p>
-        </div>
-        <div className="ml-auto hidden items-center gap-3 sm:flex">
-          <Sparkline prices={prices} />
-          <AdStat label="Mkt cap" value={formatCompactUsd(mcap)} />
-          <AdStat label="Liquidity" value={formatCompactUsd(liquidity)} />
-          <AdStat label="Volume" value={formatCompactUsd(volume)} />
-        </div>
-        <Link to="/token/$symbol" params={{ symbol: "BLUE" }} className="hidden shrink-0 sm:block">
-          <Button size="sm">Buy</Button>
+      <div className="mx-auto flex max-w-5xl items-center gap-3 px-2 py-1 sm:gap-4 sm:px-4">
+        <TokenMark symbol="BLUE" className="size-7 text-[10px]" />
+        <span className="num text-xs font-medium">{formatCompactUsd(mcap)}</span>
+        <span className={cn("num text-xs font-medium", pctClass(change))}>{formatPct(change)}</span>
+        <span className="num text-xs font-medium">{volumeXrp > 0 ? `${formatAmt(volumeXrp)} XRP` : "—"}</span>
+        <Link
+          to="/token/$symbol"
+          params={{ symbol: "BLUE" }}
+          className="ml-auto inline-flex h-7 shrink-0 items-center bg-azure px-2.5 text-xs font-semibold text-ink"
+        >
+          Buy
         </Link>
       </div>
-      <div className="mx-auto max-w-5xl px-3 pb-2 sm:hidden">
-        <div className="flex items-center gap-3">
-          <Sparkline prices={prices} />
-          <div className="grid min-w-0 flex-1 grid-cols-3 gap-2">
-            <AdStat label="Mkt cap" value={formatCompactUsd(mcap)} />
-            <AdStat label="Liq" value={formatCompactUsd(liquidity)} />
-            <AdStat label="Vol" value={formatCompactUsd(volume)} />
-          </div>
-        </div>
-        <Link to="/token/$symbol" params={{ symbol: "BLUE" }} className="mt-2 block">
-          <Button size="sm" className="w-full">
-            Buy
-          </Button>
-        </Link>
-      </div>
-    </div>
-  );
-}
-
-function AdStat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="min-w-0">
-      <p className="text-2xs text-faint">{label}</p>
-      <p className="num truncate text-xs font-medium text-ink">{value}</p>
     </div>
   );
 }

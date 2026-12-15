@@ -26,8 +26,10 @@ const STAGE_TWO: { text: string; live: boolean }[] = [
 
 const STAGE_THREE: { text: string; live: boolean }[] = [
   { text: "Buy and sell NFTs for XRP", live: true },
+  { text: "Browse xrp.cafe, bidds, and First Ledger collections, then filter by price and rarity", live: true },
+  { text: "Buy a listing, place an XRP offer, or propose an NFT-for-NFT trade from the market", live: true },
   { text: "Auction with an expiring bid or buy-now price", live: true },
-  { text: "Trade an NFT peer to peer with one address", live: true },
+  { text: "Trade an NFT peer to peer with one address, including an NFT-for-NFT proposal", live: true },
   { text: "Collection price tracing", live: false },
   { text: "Auto-buy for floor sniping", live: false },
 ];
@@ -86,7 +88,7 @@ export function WhitepaperPage() {
         </P>
         <H>Trade an NFT</H>
         <P>
-          The NFTs page reads a collection from the issuer address. You can buy an open XRP listing, list one you hold, place an expiring bid, set an expiring buy-now price, or offer an NFT to a single address. A price of 0 on a peer offer transfers it. You approve each one in your wallet. An issuer royalty, when the NFT has one, is taken by the ledger from the sale.
+          The NFTs page lists collections and their images from xrp.cafe, bidds.com, and nft.firstledger.net. Open a collection to see each NFT's image and its price in XRP. You can narrow that list by a maximum price and by rarity rank, where 1 is the rarest. On that NFT you can buy an open XRP listing, place an XRP offer, or propose an NFT-for-NFT trade. A trade offer gives your NFT only to their address for 0 XRP and names the NFT you want. It lasts 7 days. They can take it by offering theirs only to you. Both steps wait for a wallet. It is not a single atomic swap. Peer to peer can do the same, and can also offer or bid one NFT for XRP with a single address. You can list one you hold, place an expiring bid, or set an expiring buy-now price. A price of 0 on a peer XRP offer transfers it. You approve each one in your wallet. An issuer royalty, when the NFT has one, is taken by the ledger from the sale.
         </P>
       </Section>
 
