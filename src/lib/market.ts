@@ -10,6 +10,7 @@ export type TokenMeta = {
   change24h: number;
   mcapUsd: number;
   volume24hUsd: number;
+  volumeKnown?: boolean;
   liquidityUsd: number;
   holders: number;
   supply: number;
@@ -188,7 +189,7 @@ export function registerLiveToken(input: { code: string; currency: string; issue
     if (dropped && dropped !== token) META.delete(dropped.symbol);
   }
   META.set(symbol, token);
-  quotes[symbol] = { priceUsd: token.priceUsd, change24h: 0, volume24hUsd: 0 };
+  quotes[symbol] = { priceUsd: token.priceUsd, change24h: 0, volume24hUsd: 0, volumeKnown: false };
   open24.set(symbol, token.priceUsd);
   candles.set(symbol, [{ t: Date.now(), o: token.priceUsd, h: token.priceUsd, l: token.priceUsd, c: token.priceUsd }]);
   if (!input.quiet) publish();
@@ -213,6 +214,7 @@ export type LiveQuote = {
   mcapUsd: number;
   liquidityUsd: number;
   volume24hUsd: number;
+  volumeKnown?: boolean;
   holders: number;
   supply: number;
   verified: boolean;
@@ -223,7 +225,7 @@ export type LiveQuote = {
   md5?: string;
 };
 
-type Quote = { priceUsd: number; change24h: number; change1h?: number; volume24hUsd: number; mcapUsd?: number; liquidityUsd?: number };
+type Quote = { priceUsd: number; change24h: number; change1h?: number; volume24hUsd: number; volumeKnown?: boolean; mcapUsd?: number; liquidityUsd?: number };
 type Snap = {
   version: number;
   xrpUsd: number;
@@ -272,7 +274,7 @@ function buildCandles(symbol: string, price: number) {
 
 const quotes: Record<string, Quote> = {};
 for (const t of [...MAINNET, ...TOKENS]) {
-  quotes[t.symbol] = { priceUsd: t.priceUsd, change24h: t.change24h, volume24hUsd: t.volume24hUsd };
+  quotes[t.symbol] = { priceUsd: t.priceUsd, change24h: t.change24h, volume24hUsd: t.volumeKnown ? t.volume24hUsd : 0, volumeKnown: t.volumeKnown === true };
   if (t.priceUsd > 0) open24.set(t.symbol, t.priceUsd / (1 + t.change24h / 100));
 }
 
@@ -366,7 +368,8 @@ export function applyLiveBoard(input: { xrpUsd: number; tokens: LiveQuote[]; xrp
     }
     token.change24h = row.change24h;
     if (row.change1h != null) token.change1h = row.change1h;
-    token.volume24hUsd = row.volume24hUsd;
+    token.volume24hUsd = row.volumeKnown ? row.volume24hUsd : 0;
+    token.volumeKnown = row.volumeKnown;
     token.holders = row.holders;
     if (row.supply > 0) token.supply = row.supply;
     if (pooled && token.supply > 0 && token.priceUsd > 0) token.mcapUsd = token.priceUsd * token.supply;
@@ -393,7 +396,7 @@ export function applyLiveBoard(input: { xrpUsd: number; tokens: LiveQuote[]; xrp
     ) {
       token.about = `${token.name} on the XRP Ledger. Market cap, pool liquidity, and 24-hour volume refresh from the live market.`;
     }
-    const q = quotes[token.symbol] ?? { priceUsd: token.priceUsd, change24h: token.change24h, volume24hUsd: row.volume24hUsd };
+    const q = quotes[token.symbol] ?? { priceUsd: token.priceUsd, change24h: token.change24h, volume24hUsd: 0, volumeKnown: false };
     if (!pooled) {
       q.priceUsd = row.priceUsd;
       q.mcapUsd = row.mcapUsd;
@@ -405,7 +408,8 @@ export function applyLiveBoard(input: { xrpUsd: number; tokens: LiveQuote[]; xrp
     }
     q.change24h = row.change24h;
     if (row.change1h != null) q.change1h = row.change1h;
-    q.volume24hUsd = row.volume24hUsd;
+    q.volume24hUsd = token.volume24hUsd;
+    q.volumeKnown = row.volumeKnown;
     quotes[token.symbol] = q;
     if (!open24.has(token.symbol)) open24.set(token.symbol, row.priceUsd / (1 + row.change24h / 100));
   }
@@ -429,7 +433,7 @@ export function applyLiveFigures(
   for (const row of rows) {
     const token = listed().find((item) => item.currency === row.currency && item.issuer === row.issuer);
     if (!token) continue;
-    const q = quotes[token.symbol] ?? { priceUsd: token.priceUsd, change24h: token.change24h, volume24hUsd: token.volume24hUsd };
+    const q = quotes[token.symbol] ?? { priceUsd: token.priceUsd, change24h: token.change24h, volume24hUsd: token.volumeKnown ? token.volume24hUsd : 0, volumeKnown: token.volumeKnown === true };
     if (row.priceXrp > 0) {
       const priceUsd = row.priceXrp * xrpUsd;
       token.priceUsd = priceUsd;
@@ -446,11 +450,6 @@ export function applyLiveFigures(
     if (row.liquidityXrp > 0) {
       token.liquidityUsd = row.liquidityXrp * xrpUsd;
       q.liquidityUsd = token.liquidityUsd;
-    }
-    if (row.volumeXrp > 0 && !(token.volume24hUsd > 0)) {
-      const volume = row.volumeXrp * xrpUsd;
-      token.volume24hUsd = volume;
-      q.volume24hUsd = volume;
     }
     token.statsAt = Date.now();
     quotes[token.symbol] = q;
@@ -473,7 +472,7 @@ export function applyPoolPrices(
     const priceUsd = row.priceXrp * xrpUsd;
     token.priceUsd = priceUsd;
     token.poolAt = Date.now();
-    const q = quotes[token.symbol] ?? { priceUsd, change24h: token.change24h, volume24hUsd: token.volume24hUsd };
+    const q = quotes[token.symbol] ?? { priceUsd, change24h: token.change24h, volume24hUsd: token.volumeKnown ? token.volume24hUsd : 0, volumeKnown: token.volumeKnown === true };
     q.priceUsd = priceUsd;
     if (row.liquidityXrp > 0) {
       token.liquidityUsd = row.liquidityXrp * xrpUsd;
@@ -702,7 +701,7 @@ function buildLaunchCandles(symbol: string, price: number, born: number) {
 
 function quoteToken(t: TokenMeta, series: Candle[]) {
   META.set(t.symbol, t);
-  quotes[t.symbol] = { priceUsd: t.priceUsd, change24h: t.change24h, volume24hUsd: t.volume24hUsd };
+  quotes[t.symbol] = { priceUsd: t.priceUsd, change24h: t.change24h, volume24hUsd: t.volumeKnown ? t.volume24hUsd : 0, volumeKnown: t.volumeKnown === true };
   open24.set(t.symbol, t.priceUsd / (1 + t.change24h / 100));
   candles.set(t.symbol, series);
 }
@@ -771,7 +770,8 @@ export function spawnLaunch() {
     priceUsd,
     change24h: 0,
     mcapUsd: priceUsd * supply,
-    volume24hUsd: Math.round(200 + rnd() * 1800),
+    volume24hUsd: 0,
+    volumeKnown: false,
     liquidityUsd: Math.round(800 + rnd() * 6000),
     holders: 1 + Math.floor(rnd() * 6),
     supply,

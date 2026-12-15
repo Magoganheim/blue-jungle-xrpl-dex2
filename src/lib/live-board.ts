@@ -169,7 +169,9 @@ function mapToken(row: unknown, xrpUsd: number): LiveQuote | null {
   const supply = num(raw.supply);
   const mcapUsd = num(raw.marketcap) * xrpUsd;
   const liquidityUsd = num(raw.tvl) * xrpUsd;
-  const volume24hUsd = (num(raw.vol24hxrp) || num(raw.vol24h)) * xrpUsd;
+  const volXrp = finiteAmount(raw.vol24hxrp);
+  const volumeKnown = volXrp != null && xrpUsd > 0;
+  const volume24hUsd = volumeKnown ? volXrp * xrpUsd : 0;
   if (!(priceUsd > 0) || !Number.isFinite(mcapUsd) || mcapUsd > 1e15) return null;
   const label = typeof raw.name === "string" ? raw.name.trim() : "";
   const code = /^[A-Za-z0-9]{2,12}$/.test(label) ? label.toUpperCase() : currencyLabel(currency);
@@ -188,6 +190,7 @@ function mapToken(row: unknown, xrpUsd: number): LiveQuote | null {
     mcapUsd,
     liquidityUsd,
     volume24hUsd,
+    volumeKnown,
     holders: Math.max(0, Math.round(num(raw.holders))),
     supply,
     verified,
@@ -217,4 +220,13 @@ function currencyLabel(code: string) {
 function num(value: unknown) {
   const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
   return Number.isFinite(n) ? n : 0;
+}
+
+function finiteAmount(value: unknown) {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const n = Number(value);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return null;
 }

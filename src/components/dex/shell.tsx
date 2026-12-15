@@ -17,6 +17,7 @@ import { bootSparks } from "@/lib/prints";
 import { bootLaunchRisk, armLaunchNotify } from "@/lib/launch-risk";
 import { ConnectPanel } from "@/components/dex/wallet-qr";
 import { TrendingTape } from "@/components/dex/markets";
+import { NftTrendTape } from "@/components/dex/nfts";
 import { WalletAssetList } from "@/components/dex/wallet-assets";
 import { useWalletAssets, watchWallet } from "@/lib/wallet-assets";
 import { TRADERS, bootLaunchRadar, getMeta, marketStore, useMarket, xrpChange, allTokens } from "@/lib/market";
@@ -352,6 +353,7 @@ function Header() {
       </div>
       <BlueAd />
       <TrendingTape />
+      <NftTrendTape />
       <AccountSheet open={menu} onClose={() => setMenu(false)} />
     </header>
   );
@@ -363,7 +365,8 @@ function BlueAd() {
   const quote = snap.quotes.BLUE;
   const mcap = quote?.mcapUsd ?? meta?.mcapUsd ?? 0;
   const change = quote?.change24h ?? meta?.change24h ?? 0;
-  const volumeUsd = quote?.volume24hUsd ?? meta?.volume24hUsd ?? 0;
+  const volumeKnown = quote?.volumeKnown === true;
+  const volumeUsd = volumeKnown ? (quote?.volume24hUsd ?? 0) : 0;
   const volumeXrp = snap.xrpUsd > 0 && volumeUsd > 0 ? volumeUsd / snap.xrpUsd : 0;
   return (
     <div className="border-t border-line bg-ice">

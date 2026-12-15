@@ -47,7 +47,8 @@ export function Markets() {
         ...t,
         priceUsd: q?.priceUsd ?? t.priceUsd,
         change24h: q?.change24h ?? t.change24h,
-        volume24hUsd: q?.volume24hUsd ?? t.volume24hUsd,
+        volume24hUsd: q?.volumeKnown ? q.volume24hUsd : 0,
+        volumeKnown: q?.volumeKnown === true,
         mcapUsd: q?.mcapUsd ?? t.mcapUsd,
         liquidityUsd: q?.liquidityUsd ?? t.liquidityUsd,
       };
@@ -215,7 +216,8 @@ export function TrendingTape() {
           symbol: t.symbol,
           priceUsd: q?.priceUsd ?? t.priceUsd,
           change24h: q?.change24h ?? t.change24h,
-          volume24hUsd: q?.volume24hUsd ?? t.volume24hUsd,
+          volume24hUsd: q?.volumeKnown ? q.volume24hUsd : 0,
+          volumeKnown: q?.volumeKnown === true,
           mcapUsd: q?.mcapUsd ?? t.mcapUsd,
           liquidityUsd: q?.liquidityUsd ?? t.liquidityUsd,
         };
@@ -249,7 +251,7 @@ export function TrendingTape() {
                 <span className="text-xs font-semibold">{token.symbol}</span>
                 <Usd n={token.priceUsd} blur={false} className="text-xs" />
                 <Pct n={token.change24h} className="text-2xs" />
-                <span className="num text-2xs text-faint">{formatCompactUsd(token.volume24hUsd)}</span>
+                {token.volumeKnown ? <span className="num text-2xs text-faint">{formatCompactUsd(token.volume24hUsd)}</span> : null}
               </Link>
             );
           })}
@@ -272,7 +274,8 @@ function Slip({ token }: { token: TokenMeta & { priceUsd: number; change24h: num
             {token.verified ? <span className="shrink-0 text-2xs font-medium tracking-brand text-azure">VERIFIED</span> : null}
           </span>
           <span className="num mt-0.5 block truncate text-2xs text-mist md:hidden">
-            {formatCompactUsd(token.mcapUsd)} mcap · {formatCompactUsd(token.liquidityUsd)} liq · {formatCompactUsd(token.volume24hUsd)} 24h
+            {formatCompactUsd(token.mcapUsd)} mcap · {formatCompactUsd(token.liquidityUsd)} liq
+            {token.volumeKnown ? ` · ${formatCompactUsd(token.volume24hUsd)} 24h` : ""}
           </span>
         </span>
         {token.live ? <RowSpark symbol={token.symbol} /> : null}
@@ -290,7 +293,7 @@ function Slip({ token }: { token: TokenMeta & { priceUsd: number; change24h: num
         {formatCompactUsd(token.liquidityUsd)}
       </Link>
       <Link to="/token/$symbol" params={{ symbol: token.symbol }} className="num hidden px-2 text-right text-sm text-mist md:block">
-        {formatCompactUsd(token.volume24hUsd)}
+        {token.volumeKnown ? formatCompactUsd(token.volume24hUsd) : "—"}
       </Link>
       <WatchButton symbol={token.symbol} />
     </div>

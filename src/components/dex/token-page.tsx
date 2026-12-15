@@ -103,7 +103,7 @@ export function TokenPage({ symbol }: { symbol: string }) {
       <dl className="mt-4 flex gap-4 overflow-x-auto pb-1 text-sm">
         <Stat label="Market cap" value={formatCompactUsd(q?.mcapUsd ?? meta.mcapUsd)} />
         <Stat label="Liquidity" value={formatCompactUsd(q?.liquidityUsd ?? meta.liquidityUsd)} />
-        <Stat label="24h volume" value={formatCompactUsd(q?.volume24hUsd ?? meta.volume24hUsd)} />
+        <Stat label="24h volume" value={q?.volumeKnown ? formatCompactUsd(q.volume24hUsd) : "—"} />
         <Stat label="Holders" value={meta.holders > 0 ? meta.holders.toLocaleString("en-US") : "—"} />
         <Stat label="Supply" value={meta.supply > 0 ? formatAmt(meta.supply) : "—"} />
       </dl>

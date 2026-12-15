@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { Link } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
@@ -77,6 +78,29 @@ export function NftPage() {
       on = false;
     };
   }, [linked]);
+
+  useEffect(() => {
+    const openSaved = (consume: boolean) => {
+      const row = readTrendingPick();
+      if (!row) return;
+      if (consume) sessionStorage.removeItem(NFT_PICK_KEY);
+      setTab("market");
+      setPriceCap("");
+      setRankCap("");
+      void openCollection(row, { price: "", rank: "" });
+    };
+    openSaved(false);
+    const clear = window.setTimeout(() => sessionStorage.removeItem(NFT_PICK_KEY), 50);
+    const onPick = () => {
+      openSaved(false);
+      window.setTimeout(() => sessionStorage.removeItem(NFT_PICK_KEY), 50);
+    };
+    window.addEventListener(NFT_PICK_EVENT, onPick);
+    return () => {
+      window.clearTimeout(clear);
+      window.removeEventListener(NFT_PICK_EVENT, onPick);
+    };
+  }, []);
 
   async function moreCollections(page: number, queryText = activeQuery) {
     setColTried(true);
@@ -270,7 +294,7 @@ export function NftPage() {
 
       {tab === "market" && picked ? (
         <div className="mt-4">
-          <button type="button" onClick={() => { setPicked(null); setItemMarker(""); }} className="text-sm font-semibold text-azure">
+          <button type="button" onClick={() => { setPicked(null); setItemMarker(""); sessionStorage.removeItem(NFT_PICK_KEY); }} className="text-sm font-semibold text-azure">
             All collections
           </button>
           <p className="mt-2 font-semibold">{picked.name}</p>
@@ -440,6 +464,82 @@ function CollectionList({
       ) : null}
     </div>
   );
+}
+
+const NFT_PICK_KEY = "jungle-nft-open";
+const NFT_PICK_EVENT = "jungle-nft-open";
+
+export function NftTrendTape() {
+  const [rows, setRows] = useState<NftCollection[]>([]);
+  useEffect(() => {
+    let on = true;
+    void listNftCollections({ data: { page: 1, query: "" } })
+      .then((res) => {
+        if (!on) return;
+        const top = [...res.collections].sort((a, b) => b.volumeXrp - a.volumeXrp || b.floorXrp - a.floorXrp).filter((row) => row.volumeXrp > 0).slice(0, 16);
+        setRows(top);
+      })
+      .catch(() => undefined);
+    return () => {
+      on = false;
+    };
+  }, []);
+  if (!rows.length) return null;
+  let loop = rows;
+  while (loop.length < 8) loop = [...loop, ...rows];
+  const track = [...loop, ...loop];
+  return (
+    <div className="flex h-8 items-stretch overflow-hidden border-t border-line bg-paper">
+      <div className="z-10 flex shrink-0 items-center whitespace-nowrap border-r border-line bg-ice px-2 text-2xs font-semibold text-azure">
+        Trending NFTs
+      </div>
+      <div className="trend-tape min-w-0 flex-1">
+        <div className="trend-track flex h-full w-max">
+          {track.map((row, index) => {
+            const copy = index >= loop.length;
+            return (
+              <Link
+                key={`${row.issuer}-${row.taxon}-${index}`}
+                to="/nfts"
+                tabIndex={copy ? -1 : undefined}
+                aria-hidden={copy || undefined}
+                onClick={() => {
+                  sessionStorage.setItem(NFT_PICK_KEY, JSON.stringify(row));
+                  window.dispatchEvent(new Event(NFT_PICK_EVENT));
+                }}
+                className="flex shrink-0 items-center gap-1.5 border-r border-line px-2.5 hover:bg-ice"
+              >
+                <NftThumb image={row.image} fallback={row.name.slice(0, 2)} />
+                <span className="max-w-36 truncate text-xs font-semibold">{row.name}</span>
+                {row.floorXrp > 0 ? <span className="num text-2xs text-mist">{formatXrp(row.floorXrp)}</span> : null}
+                <span className="num text-2xs text-faint">{xrpCompact(row.volumeXrp)}</span>
+              </Link>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function readTrendingPick(): NftCollection | null {
+  try {
+    const raw = sessionStorage.getItem(NFT_PICK_KEY);
+    if (!raw) return null;
+    const row = JSON.parse(raw) as NftCollection;
+    if (!row || typeof row.issuer !== "string" || !/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(row.issuer)) return null;
+    if (!Number.isFinite(Number(row.taxon))) return null;
+    return row;
+  } catch {
+    return null;
+  }
+}
+
+function NftThumb({ image, fallback }: { image: string; fallback: string }) {
+  const [failed, setFailed] = useState(false);
+  const src = artSrc(image);
+  if (!src || failed) return <span className="grid size-5 shrink-0 place-items-center bg-ice text-[8px] font-semibold text-azure">{fallback}</span>;
+  return <img src={src} alt="" className="size-5 shrink-0 object-cover" referrerPolicy="no-referrer" onError={() => setFailed(true)} />;
 }
 
 function CoverArt({ image, fallback }: { image: string; fallback: string }) {
