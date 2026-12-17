@@ -118,7 +118,7 @@ export function buildAtomicBatch(input: {
   };
 }
 
-/** One signature. The 0.2 XRP desk fee is always inside it. */
+/** One signature. The 0.1 XRP desk fee is always inside it. */
 export function buildAtomicTrade(input: {
   initiator: string;
   holder: string;

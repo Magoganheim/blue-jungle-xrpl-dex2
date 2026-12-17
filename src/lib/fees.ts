@@ -2,7 +2,7 @@ export const DESK_FEE_RATE = 0.0018;
 export const DESK_FEE_CAP_XRP = 4;
 export const DESK_FEE_FREE_BUY_XRP = 5;
 export const FEE_DEST = "rsrrvV8LPFsXdiJeMVK1Vbg9rTP6jjZgpB";
-export const TRADE_FEE_DROPS = "200000";
+export const TRADE_FEE_DROPS = "100000";
 export const DEFAULT_SLIP_PCT = 2;
 
 /** 0.1% to 50%, one decimal. Bad input falls back to 2%. */
@@ -33,6 +33,14 @@ export function deskFeeXrp(notionalXrp: number, side?: "buy" | "sell") {
 
 export function xrpToDrops(xrp: number) {
   return String(Math.round(xrp * 1_000_000));
+}
+
+/** Desk fee on an NFT marketplace sale: 0.18% of the XRP price, capped at 4 XRP. */
+export function nftSaleFeeDrops(priceDrops: string) {
+  if (!/^\d+$/.test(priceDrops) || priceDrops === "0") return "0";
+  const fee = deskFeeXrp(Number(priceDrops) / 1_000_000, "sell");
+  if (!(fee > 0)) return "0";
+  return xrpToDrops(fee);
 }
 
 export function crosses(input: {

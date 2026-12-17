@@ -387,7 +387,12 @@ function allowTradeBatch(tx: Record<string, unknown>, owner: string) {
   const payments = inners.filter((row) => row.TransactionType === "Payment");
   const accepts = inners.filter((row) => row.TransactionType === "NFTokenAcceptOffer");
   if (creates.length + payments.length + accepts.length !== inners.length) fail();
-  const built = payments.length === 1 && creates.length === 0 ? allowTradeAccept(inners, owner) : fail();
+  const built =
+    payments.length === 1 && accepts.length === 1 && creates.length === 0 && inners.length === 2
+      ? allowSaleFee(inners, owner)
+      : payments.length === 1 && creates.length === 0
+        ? allowTradeAccept(inners, owner)
+        : fail();
   return {
     TransactionType: "Batch",
     Account: owner,
@@ -421,6 +426,17 @@ function innerBody(value: unknown) {
   if (rest === 0) delete tx.Flags;
   else tx.Flags = rest;
   return tx;
+}
+
+function allowSaleFee(inners: Record<string, unknown>[], owner: string): Record<string, unknown>[] {
+  const accept = inners[0];
+  const pay = inners[1];
+  if (!accept || accept.TransactionType !== "NFTokenAcceptOffer" || !pay || pay.TransactionType !== "Payment") fail();
+  if (account(pay.Destination) !== FEE_DEST || pay.DestinationTag != null || pay.Paths != null || pay.SendMax != null) fail();
+  return [
+    nftAccept(accept, owner) as Record<string, unknown>,
+    { TransactionType: "Payment", Account: owner, Destination: FEE_DEST, Amount: drops(pay.Amount, FEE_CAP) },
+  ];
 }
 
 function allowTradeAccept(inners: Record<string, unknown>[], owner: string): Record<string, unknown>[] {

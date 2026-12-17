@@ -1621,7 +1621,7 @@ export const openAtomicTrade = createServerFn({ method: "POST" })
     const from = await accountRoot(initiator);
     const to = await accountRoot(data.holder);
     if (!from || !to) throw new Error("Could not read a wallet sequence. Nothing was submitted.");
-    if (from.balance < 400_000n) throw new Error("This wallet does not have the 0.2 XRP desk fee. Nothing was submitted.");
+    if (from.balance < 200_000n) throw new Error("This wallet does not have the 0.1 XRP desk fee. Nothing was submitted.");
     const clock = await rippleClock();
     const trade = buildAtomicTrade({
       initiator,
@@ -1636,7 +1636,7 @@ export const openAtomicTrade = createServerFn({ method: "POST" })
     if (!batch || trade.batches.length !== 1) throw new Error("This trade cannot fit in one transaction.");
     const opened = await pushTradeLock(
       batch as Record<string, unknown>,
-      "Lock this NFT trade. Nothing moves until the other wallet signs the same transaction. 0.2 XRP goes from you to the desk. If any NFT cannot move, nothing moves.",
+      "Lock this NFT trade. Nothing moves until the other wallet signs the same transaction. 0.1 XRP goes from you to the desk. If any NFT cannot move, nothing moves.",
     );
     return { steps: [{ uuid: opened.uuid, url: opened.url }], uuid: opened.uuid, url: opened.url };
   });
