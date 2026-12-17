@@ -279,7 +279,7 @@ export async function tradeSigner() {
 }
 
 /** Ask Xaman to sign the lock only. The batch is not submitted, so no NFT offer is created. */
-export async function pushTradeLock(txjson: Record<string, unknown>, instruction?: string) {
+export async function pushTradeLock(txjson: Record<string, unknown>, instruction?: string, expireMinutes = 10) {
   const session = await readSession();
   const auth = keys();
   if (!session || session.mode !== "own" || !auth) {
@@ -298,7 +298,7 @@ export async function pushTradeLock(txjson: Record<string, unknown>, instruction
           instruction ||
           "Lock this NFT trade. Nothing moves until the other wallet signs the same transaction. If any NFT cannot move, nothing moves.",
       },
-      options: { submit: false, expire: 10, signer: session.address },
+      options: { submit: false, expire: expireMinutes, signer: session.address },
     }),
     signal: AbortSignal.timeout(8000),
   });

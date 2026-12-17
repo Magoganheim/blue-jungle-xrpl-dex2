@@ -739,7 +739,9 @@ export const assertNftTrade = createServerFn({ method: "POST" })
     const owner = String(info?.owner ?? info?.Owner ?? "");
     if (owner !== data.holder) throw new Error("You no longer hold the NFT they asked for. Nothing was submitted.");
     const buys = await offers("nft_buy_offers", data.wantId, false);
-    const fee = buys.find((bid) => bid.owner === data.from && bid.destination === data.holder && bid.drops === TRADE_FEE_DROPS);
+    const fee =
+      buys.find((bid) => bid.owner === data.from && bid.destination === data.holder && bid.drops === TRADE_FEE_DROPS) ??
+      buys.find((bid) => bid.owner === data.from && bid.destination === data.holder && bid.drops === "200000");
     if (!fee) throw new Error("Your NFT cannot move to them in this trade, so nothing was submitted.");
     for (const leg of data.legs) {
       const sells = await sellOffers(leg.nftId);
@@ -1847,3 +1849,417 @@ export const dropAtomicTrade = createServerFn({ method: "POST" })
     return { ok: true as const };
   });
 
+
+const SWAP_UUID = /^[0-9a-f-]{36}$/i;
+
+export type DeskSwap = {
+  id: string;
+  maker: string;
+  taker: string;
+  makerNfts: string[];
+  takerNfts: string[];
+  makerXrp: string;
+  takerXrp: string;
+  status: string;
+  submitter: string;
+  cosigner: string;
+  expiration: number;
+  hash: string;
+};
+
+type DeskRow = {
+  id: string;
+  maker: string;
+  taker: string;
+  maker_nfts: string;
+  taker_nfts: string;
+  maker_xrp: string;
+  taker_xrp: string;
+  status: string;
+  submitter: string;
+  cosigner: string;
+  prepared_json: string;
+  cosigned_json: string;
+  outer_hash: string;
+  expiration: number;
+  submitter_sequence: number;
+  cosigner_sequence: number;
+};
+
+function splitIds(value: string) {
+  return value.split(",").map((id) => id.trim()).filter(Boolean);
+}
+
+function asDesk(row: DeskRow): DeskSwap {
+  return {
+    id: row.id,
+    maker: row.maker,
+    taker: row.taker,
+    makerNfts: splitIds(row.maker_nfts),
+    takerNfts: splitIds(row.taker_nfts),
+    makerXrp: row.maker_xrp || "",
+    takerXrp: row.taker_xrp || "",
+    status: row.status,
+    submitter: row.submitter || "",
+    cosigner: row.cosigner || "",
+    expiration: Number(row.expiration) || 0,
+    hash: row.outer_hash || "",
+  };
+}
+
+async function deskRow(id: string) {
+  const { getSql } = await import("@/lib/db");
+  const sql = await getSql();
+  const rows = await sql<DeskRow>`select * from nft_swap_desk where id = ${id} limit 1`;
+  return { sql, row: rows[0] ?? null };
+}
+
+async function ownedBy(address: string, ids: string[], who: string) {
+  for (const id of ids) {
+    if ((await nftOwner(id)) !== address) return `NFT …${id.slice(-6)} is not in ${who}. Nothing was submitted.`;
+  }
+  return "";
+}
+
+async function swapNetworkFee(innerCount: number) {
+  const result = await ledger("fee", {});
+  const drops = result?.drops as { base_fee?: string; open_ledger_fee?: string; minimum_fee?: string } | undefined;
+  const base = BigInt(drops?.base_fee || "10");
+  const open = BigInt(drops?.open_ledger_fee || drops?.minimum_fee || base.toString());
+  const unit = open > base ? open : base;
+  const need = unit * BigInt(2 + innerCount + 1);
+  if (need <= 0n || need > 5000n) throw new Error("The network fee is too high to start this swap. Nothing was signed.");
+  return need.toString();
+}
+
+function xrpSide(makerXrp: string, takerXrp: string) {
+  return { maker: makerXrp || null, taker: takerXrp || null };
+}
+
+export const proposeDeskSwap = createServerFn({ method: "POST" })
+  .validator((input: { taker?: string; giveIds?: string[]; wantIds?: string[]; giveXrp?: string; wantXrp?: string }) => {
+    const taker = String(input?.taker ?? "").trim();
+    const giveIds = (Array.isArray(input?.giveIds) ? input.giveIds : []).map((id) => String(id ?? "").trim().toUpperCase());
+    const wantIds = (Array.isArray(input?.wantIds) ? input.wantIds : []).map((id) => String(id ?? "").trim().toUpperCase());
+    const giveXrp = String(input?.giveXrp ?? "").trim().slice(0, 24);
+    const wantXrp = String(input?.wantXrp ?? "").trim().slice(0, 24);
+    if (!ADDR.test(taker) || giveIds.length > 4 || wantIds.length > 4) throw new Error("Bad swap.");
+    return { taker, giveIds, wantIds, giveXrp, wantXrp };
+  })
+  .handler(async ({ data }) => {
+    const { tradeSigner } = await import("@/lib/xaman-session.server");
+    const { checkSwapTerms, dropsFromXrp } = await import("@/lib/nft-atomic");
+    const maker = await tradeSigner();
+    if (maker === data.taker) throw new Error("A swap needs two different wallets.");
+    const giveDrops = data.giveXrp ? dropsFromXrp(data.giveXrp) : null;
+    const wantDrops = data.wantXrp ? dropsFromXrp(data.wantXrp) : null;
+    if (data.giveXrp && !giveDrops) throw new Error("The XRP amount must be a positive number with at most 6 decimals.");
+    if (data.wantXrp && !wantDrops) throw new Error("The XRP amount must be a positive number with at most 6 decimals.");
+    const terms = checkSwapTerms({
+      maker,
+      taker: data.taker,
+      makerNfts: data.giveIds,
+      takerNfts: data.wantIds,
+      makerXrpDrops: giveDrops,
+      takerXrpDrops: wantDrops,
+    });
+    if (!terms.ok) throw new Error(terms.reason);
+    const yours = await ownedBy(maker, data.giveIds, "your wallet");
+    if (yours) throw new Error(yours);
+    const theirs = await ownedBy(data.taker, data.wantIds, "their wallet");
+    if (theirs) throw new Error(theirs);
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    const id = crypto.randomUUID();
+    await sql`
+      insert into nft_swap_desk (id, maker, taker, maker_nfts, taker_nfts, maker_xrp, taker_xrp, status)
+      values (${id}, ${maker}, ${data.taker}, ${data.giveIds.join(",")}, ${data.wantIds.join(",")}, ${giveDrops ?? ""}, ${wantDrops ?? ""}, ${"proposed"})
+    `;
+    return { id };
+  });
+
+export const answerDeskSwap = createServerFn({ method: "POST" })
+  .validator((input: { id?: string; account?: string; accept?: boolean }) => {
+    const id = String(input?.id ?? "").trim();
+    const account = String(input?.account ?? "").trim();
+    if (!SWAP_UUID.test(id) || !ADDR.test(account)) throw new Error("Bad swap.");
+    return { id, account, accept: input?.accept === true };
+  })
+  .handler(async ({ data }) => {
+    const { sql, row } = await deskRow(data.id);
+    if (!row || row.taker !== data.account || row.status !== "proposed") throw new Error("That swap is not waiting for this wallet.");
+    const status = data.accept ? "agreed" : "declined";
+    await sql`update nft_swap_desk set status = ${status} where id = ${data.id} and status = ${"proposed"} and taker = ${data.account}`;
+    return { ok: true as const, status };
+  });
+
+export const cancelDeskSwap = createServerFn({ method: "POST" })
+  .validator((input: { id?: string; account?: string }) => {
+    const id = String(input?.id ?? "").trim();
+    const account = String(input?.account ?? "").trim();
+    if (!SWAP_UUID.test(id) || !ADDR.test(account)) throw new Error("Bad swap.");
+    return { id, account };
+  })
+  .handler(async ({ data }) => {
+    const { sql, row } = await deskRow(data.id);
+    if (!row || (row.maker !== data.account && row.taker !== data.account)) throw new Error("That swap is not yours.");
+    if (row.status !== "proposed" && row.status !== "agreed") throw new Error("This swap has already started. Send any other transaction from either wallet and it stops.");
+    await sql`update nft_swap_desk set status = ${"cancelled"} where id = ${data.id} and status in (${"proposed"}, ${"agreed"})`;
+    return { ok: true as const };
+  });
+
+export const startDeskSwap = createServerFn({ method: "POST" })
+  .validator((input: { id?: string; account?: string }) => {
+    const id = String(input?.id ?? "").trim();
+    const account = String(input?.account ?? "").trim();
+    if (!SWAP_UUID.test(id) || !ADDR.test(account)) throw new Error("Bad swap.");
+    return { id, account };
+  })
+  .handler(async ({ data }) => {
+    const { sql, row } = await deskRow(data.id);
+    if (!row || (row.maker !== data.account && row.taker !== data.account)) throw new Error("That swap is not yours.");
+    const { buildSwapBatch, checkSwapTerms, SWAP_SIGN_SECONDS, SWAP_MIN_SIGN_SECONDS } = await import("@/lib/nft-atomic");
+    const makerNfts = splitIds(row.maker_nfts);
+    const takerNfts = splitIds(row.taker_nfts);
+    const xrp = xrpSide(row.maker_xrp, row.taker_xrp);
+    const terms = checkSwapTerms({
+      maker: row.maker,
+      taker: row.taker,
+      makerNfts,
+      takerNfts,
+      makerXrpDrops: xrp.maker,
+      takerXrpDrops: xrp.taker,
+    });
+    if (!terms.ok) throw new Error(terms.reason);
+    const clock = await rippleClock();
+    const live = row.status === "signing" || row.status === "cosigned";
+    if (live && row.expiration >= clock.close + SWAP_MIN_SIGN_SECONDS) {
+      throw new Error("This swap is already in its 30 minutes. Do not start another.");
+    }
+    if (!live && row.status !== "agreed" && row.status !== "expired") {
+      throw new Error("Both wallets have to agree before the 30 minutes start.");
+    }
+    const yours = await ownedBy(row.maker, makerNfts, "the first wallet");
+    if (yours) throw new Error(yours);
+    const theirs = await ownedBy(row.taker, takerNfts, "the second wallet");
+    if (theirs) throw new Error(theirs);
+    const makerRoot = await accountRoot(row.maker);
+    const takerRoot = await accountRoot(row.taker);
+    if (!makerRoot || !takerRoot || !clock.index) throw new Error("Could not read a wallet sequence. Nothing was signed.");
+    const payer = xrp.maker ? makerRoot : xrp.taker ? takerRoot : null;
+    const paying = xrp.maker || xrp.taker;
+    if (payer && paying && payer.balance < BigInt(paying) + 1_000_000n) {
+      throw new Error("The wallet adding XRP does not have that much to send. Nothing was signed.");
+    }
+    const fee = await swapNetworkFee(terms.innerCount);
+    const expiration = clock.close + SWAP_SIGN_SECONDS;
+    const batch = buildSwapBatch({
+      submitter: row.taker,
+      cosigner: row.maker,
+      submitterNfts: takerNfts,
+      cosignerNfts: makerNfts,
+      submitterXrpDrops: xrp.taker,
+      cosignerXrpDrops: xrp.maker,
+      submitterSequence: takerRoot.sequence,
+      cosignerSequence: makerRoot.sequence,
+      expiration,
+      fee,
+      lastLedger: clock.index + 500,
+    });
+    const prepared = JSON.stringify(batch);
+    const updated = await sql`
+      update nft_swap_desk
+      set status = ${"signing"}, submitter = ${row.taker}, cosigner = ${row.maker}, prepared_json = ${prepared},
+          cosigned_json = ${""}, expiration = ${expiration}, submitter_sequence = ${takerRoot.sequence}, cosigner_sequence = ${makerRoot.sequence}
+      where id = ${data.id} and status = ${row.status}
+      returning id
+    `;
+    if (!updated[0]) throw new Error("This swap changed while it was starting. Nothing was signed.");
+    return { id: data.id };
+  });
+
+export const openDeskSignature = createServerFn({ method: "POST" })
+  .validator((input: { id?: string }) => {
+    const id = String(input?.id ?? "").trim();
+    if (!SWAP_UUID.test(id)) throw new Error("Bad swap.");
+    return { id };
+  })
+  .handler(async ({ data }) => {
+    const { tradeSigner, pushTradeLock } = await import("@/lib/xaman-session.server");
+    const { explainSwapBatch, SWAP_MIN_SIGN_SECONDS } = await import("@/lib/nft-atomic");
+    const maker = await tradeSigner();
+    const { row } = await deskRow(data.id);
+    if (!row || row.status !== "signing" || row.cosigner !== maker) throw new Error("You sign first, in Xaman. This swap is not ready for that.");
+    let prepared: unknown;
+    try {
+      prepared = JSON.parse(row.prepared_json);
+    } catch {
+      throw new Error("This swap can no longer be read. Nothing was signed.");
+    }
+    const read = explainSwapBatch(prepared);
+    if (!read.ok || read.swap.cosigned) throw new Error(`The prepared swap is not one this desk would build (${read.ok ? "already signed" : read.reason}). Do not sign it.`);
+    const clock = await rippleClock();
+    if (row.expiration < clock.close + SWAP_MIN_SIGN_SECONDS) throw new Error("Less than 3 minutes left, not enough to sign safely. Start it again for a fresh 30 minutes.");
+    const makerRoot = await accountRoot(row.maker);
+    const takerRoot = await accountRoot(row.taker);
+    if (!makerRoot || !takerRoot || makerRoot.sequence !== row.cosigner_sequence || takerRoot.sequence !== row.submitter_sequence) {
+      throw new Error("A wallet sent another transaction, so this swap stopped. Nothing was signed.");
+    }
+    const opened = await pushTradeLock(
+      prepared as Record<string, unknown>,
+      "Sign this swap first. Nothing is sent yet. Do not use this wallet for anything else until the swap is done, or it stops and nothing moves.",
+      20,
+    );
+    return { uuid: opened.uuid, url: opened.url };
+  });
+
+export const finishDeskSignature = createServerFn({ method: "POST" })
+  .validator((input: { id?: string; uuid?: string }) => {
+    const id = String(input?.id ?? "").trim();
+    const uuid = String(input?.uuid ?? "").trim();
+    if (!SWAP_UUID.test(id) || !/^[0-9a-f-]{36}$/i.test(uuid)) throw new Error("Bad sign request.");
+    return { id, uuid };
+  })
+  .handler(async ({ data }) => {
+    const { tradeLockHex, tradeSigner } = await import("@/lib/xaman-session.server");
+    const signed = await tradeLockHex(data.uuid);
+    if (signed.rejected) return { ready: false, rejected: true };
+    if (!signed.hex) return { ready: false, rejected: false };
+    const { decode } = await import("ripple-binary-codec");
+    const { explainSwapBatch, swapMatchesTerms, swapSignatureOk, signerOwnsKey } = await import("@/lib/nft-atomic");
+    let decoded: Record<string, unknown>;
+    try {
+      decoded = decode(signed.hex) as Record<string, unknown>;
+    } catch {
+      throw new Error("Xaman signed, but the swap could not be read. Nothing was posted.");
+    }
+    const read = explainSwapBatch(decoded);
+    if (!read.ok || !read.swap.cosigned || !swapSignatureOk(decoded)) {
+      throw new Error(`The prepared swap is not one this desk would build (${read.ok ? "bad signature" : read.reason}). Do not sign it. Nothing was posted.`);
+    }
+    const maker = await tradeSigner();
+    const { sql, row } = await deskRow(data.id);
+    if (!row || row.status !== "signing" || row.maker !== maker || row.cosigner !== maker) throw new Error("That signature is for a different swap. Nothing was posted.");
+    const match = swapMatchesTerms(read.swap, {
+      maker: row.maker,
+      taker: row.taker,
+      makerNfts: splitIds(row.maker_nfts),
+      takerNfts: splitIds(row.taker_nfts),
+      makerXrp: row.maker_xrp,
+      takerXrp: row.taker_xrp,
+    });
+    if (!match || read.swap.expiration !== row.expiration || read.swap.outerSequence !== row.submitter_sequence || read.swap.cosignerFirstSequence !== row.cosigner_sequence) {
+      throw new Error("The prepared swap does not match the terms you agreed. Do not sign it. Nothing was posted.");
+    }
+    const root = await accountRoot(maker);
+    if (!root || !signerOwnsKey(read.swap.pub, maker, root.regularKey, root.masterDisabled)) {
+      throw new Error("Xaman signed with a key this account does not use. Nothing was posted.");
+    }
+    const stored = {
+      TransactionType: "Batch",
+      Account: decoded.Account,
+      Sequence: decoded.Sequence,
+      Flags: decoded.Flags,
+      Fee: decoded.Fee,
+      LastLedgerSequence: decoded.LastLedgerSequence,
+      RawTransactions: decoded.RawTransactions,
+      BatchSigners: decoded.BatchSigners,
+    };
+    await sql`update nft_swap_desk set status = ${"cosigned"}, cosigned_json = ${JSON.stringify(stored)} where id = ${data.id} and status = ${"signing"}`;
+    return { ready: true, rejected: false };
+  });
+
+export const claimDeskSwap = createServerFn({ method: "POST" })
+  .validator((input: { id?: string; account?: string }) => {
+    const id = String(input?.id ?? "").trim();
+    const account = String(input?.account ?? "").trim();
+    if (!SWAP_UUID.test(id) || !ADDR.test(account)) throw new Error("Bad swap.");
+    return { id, account };
+  })
+  .handler(async ({ data }) => {
+    const { row } = await deskRow(data.id);
+    if (!row || row.status !== "cosigned" || row.submitter !== data.account || row.taker !== data.account) {
+      throw new Error("You sign last. This swap is not ready for that.");
+    }
+    const { explainSwapBatch, swapSignatureOk } = await import("@/lib/nft-atomic");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.cosigned_json);
+    } catch {
+      throw new Error("This swap can no longer be read. Nothing was submitted.");
+    }
+    const read = explainSwapBatch(parsed);
+    if (!read.ok || !swapSignatureOk(parsed)) throw new Error("This swap can no longer be read. Nothing was submitted.");
+    const clock = await rippleClock();
+    if (row.expiration < clock.close + 20) throw new Error("Time is up for this version of the swap. Start it again for a fresh 30 minutes.");
+    const makerRoot = await accountRoot(row.maker);
+    const takerRoot = await accountRoot(row.taker);
+    if (!makerRoot || !takerRoot || makerRoot.sequence !== row.cosigner_sequence || takerRoot.sequence !== row.submitter_sequence) {
+      throw new Error("A wallet sent another transaction, so this swap stopped. Nothing was submitted.");
+    }
+    const makerMiss = await ownedBy(row.maker, splitIds(row.maker_nfts), "the first wallet");
+    const takerMiss = await ownedBy(row.taker, splitIds(row.taker_nfts), "the second wallet");
+    if (makerMiss || takerMiss) throw new Error(makerMiss || takerMiss);
+    return { txJson: JSON.stringify(parsed) };
+  });
+
+export const confirmDeskSwap = createServerFn({ method: "POST" })
+  .validator((input: { id?: string; hash?: string }) => {
+    const id = String(input?.id ?? "").trim();
+    const hash = String(input?.hash ?? "").trim().toUpperCase().replace(/^0X/, "");
+    if (!SWAP_UUID.test(id)) throw new Error("Bad swap.");
+    if (hash && !NFT_ID.test(hash)) throw new Error("Bad transaction.");
+    return { id, hash };
+  })
+  .handler(async ({ data }) => {
+    const { sql, row } = await deskRow(data.id);
+    if (!row) return { settled: false, hash: "" };
+    const makerNfts = splitIds(row.maker_nfts);
+    const takerNfts = splitIds(row.taker_nfts);
+    for (const id of makerNfts) if ((await nftOwner(id)) !== row.taker) return { settled: false, hash: row.outer_hash || data.hash };
+    for (const id of takerNfts) if ((await nftOwner(id)) !== row.maker) return { settled: false, hash: row.outer_hash || data.hash };
+    const hash = data.hash || row.outer_hash || "";
+    await sql`update nft_swap_desk set status = ${"settled"}, outer_hash = ${hash} where id = ${data.id}`;
+    return { settled: true, hash };
+  });
+
+export const listDeskSwaps = createServerFn({ method: "POST" })
+  .validator((input: { account?: string; nftId?: string }) => {
+    const account = String(input?.account ?? "").trim();
+    const nftId = String(input?.nftId ?? "").trim().toUpperCase();
+    if (account && !ADDR.test(account)) throw new Error("Bad account.");
+    if (nftId && !NFT_ID.test(nftId)) throw new Error("Bad NFT.");
+    if (!account && !nftId) throw new Error("Nothing to look up.");
+    return { account, nftId };
+  })
+  .handler(async ({ data }) => {
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    const rows = data.account
+      ? await sql<DeskRow>`
+          select * from nft_swap_desk
+          where maker = ${data.account} or taker = ${data.account}
+             or (${data.nftId} <> '' and (maker_nfts like ${"%" + data.nftId + "%"} or taker_nfts like ${"%" + data.nftId + "%"}))
+          order by created_at desc
+          limit 40
+        `
+      : await sql<DeskRow>`
+          select * from nft_swap_desk
+          where maker_nfts like ${"%" + data.nftId + "%"} or taker_nfts like ${"%" + data.nftId + "%"}
+          order by created_at desc
+          limit 40
+        `;
+    const clock = await rippleClock();
+    const swaps: DeskSwap[] = [];
+    for (const row of rows) {
+      const swap = asDesk(row);
+      if ((swap.status === "signing" || swap.status === "cosigned") && swap.expiration > 0 && swap.expiration < clock.close) {
+        await sql`update nft_swap_desk set status = ${"expired"} where id = ${swap.id} and status in (${"signing"}, ${"cosigned"})`;
+        swap.status = "expired";
+      }
+      if (!data.nftId || swap.makerNfts.includes(data.nftId) || swap.takerNfts.includes(data.nftId) || swap.maker === data.account || swap.taker === data.account) {
+        swaps.push(swap);
+      }
+    }
+    return { swaps: swaps.filter((swap) => swap.status !== "cancelled" && swap.status !== "declined").slice(0, 20) };
+  });

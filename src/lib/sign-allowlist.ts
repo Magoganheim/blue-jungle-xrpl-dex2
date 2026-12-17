@@ -1,5 +1,5 @@
 import { FEE_DEST, TRADE_FEE_DROPS } from "@/lib/fees";
-import { atomicSignatureOk, readAtomicBatch } from "@/lib/nft-atomic";
+import { atomicSignatureOk, explainSwapBatch, readAtomicBatch, swapSignatureOk } from "@/lib/nft-atomic";
 
 const ACCOUNT = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 const DROPS = /^[0-9]{1,16}$/;
@@ -355,6 +355,24 @@ const TF_BATCH_ALL = 0x00010000;
 const TF_BATCH_INNER = 0x40000000;
 
 function allowAtomicLock(tx: Record<string, unknown>, owner: string) {
+  const swap = explainSwapBatch(tx);
+  if (swap.ok) {
+    if (swap.swap.submitter !== owner || !swap.swap.cosigned || !swapSignatureOk(tx)) fail();
+    const fee = drops(tx.Fee, 5000n);
+    if (typeof tx.LastLedgerSequence !== "number" || !Number.isInteger(tx.LastLedgerSequence) || tx.LastLedgerSequence < 1 || tx.LastLedgerSequence > 0xffffffff) {
+      fail();
+    }
+    return {
+      TransactionType: "Batch",
+      Account: owner,
+      Sequence: swap.swap.outerSequence,
+      Flags: 0x00010000,
+      Fee: fee,
+      LastLedgerSequence: tx.LastLedgerSequence,
+      RawTransactions: tx.RawTransactions,
+      BatchSigners: tx.BatchSigners,
+    };
+  }
   const parts = readAtomicBatch(tx);
   if (!parts || parts.holder !== owner || !atomicSignatureOk(tx)) fail();
   const fee = tx.Fee == null ? "" : drops(tx.Fee, 200_000n);
@@ -387,26 +405,32 @@ function allowTradeBatch(tx: Record<string, unknown>, owner: string) {
   const payments = inners.filter((row) => row.TransactionType === "Payment");
   const accepts = inners.filter((row) => row.TransactionType === "NFTokenAcceptOffer");
   if (creates.length + payments.length + accepts.length !== inners.length) fail();
+  const outerSeq = seqOf(tx.Sequence);
   const built =
     payments.length === 1 && accepts.length === 1 && creates.length === 0 && inners.length === 2
       ? allowSaleFee(inners, owner)
       : payments.length === 1 && creates.length === 0
         ? allowTradeAccept(inners, owner)
         : fail();
-  return {
+  const sequences = inners.map((row) => seqOf(row.Sequence));
+  if (sequences.some((n) => n > 0) && (!outerSeq || sequences.some((n, index) => n !== outerSeq + 1 + index))) fail();
+  const locked: Record<string, unknown> = {
     TransactionType: "Batch",
     Account: owner,
     Flags: TF_BATCH_ALL,
-    RawTransactions: built.map((row) => ({
+    RawTransactions: built.map((row, index) => ({
       RawTransaction: {
         ...row,
         Account: owner,
         Flags: (typeof row.Flags === "number" ? row.Flags : 0) | TF_BATCH_INNER,
         Fee: "0",
         SigningPubKey: "",
+        ...(sequences[index] ? { Sequence: sequences[index] } : {}),
       },
     })),
   };
+  if (outerSeq) locked.Sequence = outerSeq;
+  return locked;
 }
 
 function innerBody(value: unknown) {
@@ -414,6 +438,7 @@ function innerBody(value: unknown) {
   const raw = (value as { RawTransaction?: unknown }).RawTransaction;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail();
   const tx = { ...(raw as Record<string, unknown>) };
+  const sequence = seqOf(tx.Sequence);
   delete tx.Fee;
   delete tx.SigningPubKey;
   delete tx.Sequence;
@@ -425,7 +450,13 @@ function innerBody(value: unknown) {
   const rest = flags & ~TF_BATCH_INNER;
   if (rest === 0) delete tx.Flags;
   else tx.Flags = rest;
+  if (sequence) tx.Sequence = sequence;
   return tx;
+}
+
+function seqOf(value: unknown) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0 || value > 0xffffffff) return 0;
+  return value;
 }
 
 function allowSaleFee(inners: Record<string, unknown>[], owner: string): Record<string, unknown>[] {
