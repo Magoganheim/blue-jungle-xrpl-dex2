@@ -80,11 +80,11 @@ export function installJoeyBridge() {
   if (typeof window === "undefined" || !isJoeyPopup()) return () => undefined;
   const onMessage = (event: MessageEvent) => {
     if (event.origin !== window.location.origin) return;
-    const data = event.data as { source?: string; dir?: string; id?: string; op?: string; account?: string; tx?: Record<string, unknown>; xrp?: number };
+    const data = event.data as { source?: string; dir?: string; id?: string; op?: string; account?: string; tx?: Record<string, unknown>; xrp?: number; autofill?: boolean };
     const id = data.id;
     const op = data.op;
     if (!data || data.source !== BRIDGE || data.dir !== "req" || !id || !op) return;
-    void handleBridge({ id, op, account: data.account, tx: data.tx, xrp: data.xrp })
+    void handleBridge({ id, op, account: data.account, tx: data.tx, xrp: data.xrp, autofill: data.autofill })
       .then((result) => window.opener?.postMessage({ source: BRIDGE, dir: "res", ...result }, window.location.origin))
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : "Joey did not finish.";
@@ -240,6 +240,7 @@ export async function submitConnected(
   from: string,
   tx: { TransactionType: string } & Record<string, unknown>,
   session?: WalletSession,
+  opts?: { autofill?: boolean },
 ) {
   const txJson = { ...tx, Account: typeof tx.Account === "string" ? tx.Account : from };
   const live = await linkedSession(session);
@@ -255,11 +256,11 @@ export async function submitConnected(
     if (live?.topic || (await joey.hasJoeySession())) return joey.signJoeyQr(from, txJson, live?.topic, "joey");
   }
   if (isFramed() && !isJoeyAvailable() && !isJoeyPopup()) {
-    const result = await askBridge({ op: "sign", account: from, tx: txJson });
+    const result = await askBridge({ op: "sign", account: from, tx: txJson, autofill: opts?.autofill });
     if (!result.hash) throw new Error(result.message || "Joey did not submit that transaction.");
     return result.hash;
   }
-  return submitJoeyHere(from, txJson);
+  return submitJoeyHere(from, txJson, opts);
 }
 
 export async function connectGem() {
@@ -448,12 +449,16 @@ async function signBulk(joey: Awaited<ReturnType<typeof loadJoey>>, from: string
   return hashes;
 }
 
-async function submitJoeyHere(from: string, tx: { TransactionType: string } & Record<string, unknown>) {
+async function submitJoeyHere(
+  from: string,
+  tx: { TransactionType: string } & Record<string, unknown>,
+  opts?: { autofill?: boolean },
+) {
   const joey = await loadJoey(8000);
   await assertMainnet(joey);
   const txJson = { ...tx, Account: typeof tx.Account === "string" ? tx.Account : from };
   try {
-    const result = await signOnce(joey, from, txJson);
+    const result = await signOnce(joey, from, txJson, opts);
     return result;
   } catch (error) {
     if (!unauthorized(error)) throw friendlyJoey(error);
@@ -463,33 +468,42 @@ async function submitJoeyHere(from: string, tx: { TransactionType: string } & Re
       throw friendlyJoey(connectError);
     }
     try {
-      return await signOnce(joey, from, txJson);
+      return await signOnce(joey, from, txJson, opts);
     } catch (retryError) {
       throw friendlyJoey(retryError);
     }
   }
 }
 
-async function signOnce(joey: Awaited<ReturnType<typeof loadJoey>>, from: string, tx: { TransactionType: string } & Record<string, unknown>) {
+async function signOnce(
+  joey: Awaited<ReturnType<typeof loadJoey>>,
+  from: string,
+  tx: { TransactionType: string } & Record<string, unknown>,
+  opts?: { autofill?: boolean },
+) {
   const result = await joey.signAndSubmitTransaction({
     account: from,
     chain: "xrpl:0",
-    autofill: true,
+    autofill: opts?.autofill !== false,
     tx_json: tx,
   });
   if (result.engine_result && result.engine_result !== "tesSUCCESS") {
     throw new Error(result.engine_result_message || result.engine_result);
   }
+  const applied = (result as { batch?: { applied?: string } }).batch?.applied;
+  if (tx.TransactionType === "Batch" && applied && applied !== "all" && applied !== "unknown") {
+    throw new Error("The trade rolled back. No NFT moved.");
+  }
   return result.hash;
 }
 
-async function handleBridge(data: { id: string; op: string; account?: string; tx?: Record<string, unknown>; xrp?: number }): Promise<BridgeResult> {
+async function handleBridge(data: { id: string; op: string; account?: string; tx?: Record<string, unknown>; xrp?: number; autofill?: boolean }): Promise<BridgeResult> {
   if (data.op === "connect") {
     const address = await connectJoeyHere();
     return { id: data.id, ok: true, address };
   }
   if (data.op === "sign" && data.account && data.tx && typeof data.tx.TransactionType === "string") {
-    const hash = await submitJoeyHere(data.account, data.tx as { TransactionType: string });
+    const hash = await submitJoeyHere(data.account, data.tx as { TransactionType: string }, { autofill: data.autofill });
     return { id: data.id, ok: true, hash };
   }
   if (data.op === "fee" && data.account && typeof data.xrp === "number") {
@@ -509,7 +523,7 @@ function bridgeConnect() {
 let bridgeWindow: Window | null = null;
 let bridgeReady: Promise<void> | null = null;
 
-function askBridge(body: { op: string; account?: string; tx?: Record<string, unknown>; xrp?: number }) {
+function askBridge(body: { op: string; account?: string; tx?: Record<string, unknown>; xrp?: number; autofill?: boolean }) {
   const popup = ensureBridge();
   const id = crypto.randomUUID();
   return new Promise<BridgeResult>((resolve, reject) => {

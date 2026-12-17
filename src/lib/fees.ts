@@ -2,6 +2,7 @@ export const DESK_FEE_RATE = 0.0018;
 export const DESK_FEE_CAP_XRP = 4;
 export const DESK_FEE_FREE_BUY_XRP = 5;
 export const FEE_DEST = "rsrrvV8LPFsXdiJeMVK1Vbg9rTP6jjZgpB";
+export const TRADE_FEE_DROPS = "200000";
 export const DEFAULT_SLIP_PCT = 2;
 
 /** 0.1% to 50%, one decimal. Bad input falls back to 2%. */

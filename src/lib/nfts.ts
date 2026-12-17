@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { TRADE_FEE_DROPS } from "@/lib/fees";
 
 const ADDR = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 const NFT_ID = /^[A-F0-9]{64}$/;
@@ -29,6 +30,9 @@ export type NftItem = {
   yours: NftOffer[];
   valueXrp: number;
   rarityRank: number;
+  collectionName?: string;
+  collectionImage?: string;
+  collectionSource?: "cafe" | "xrpl";
 };
 
 export type NftSwap = {
@@ -111,6 +115,65 @@ async function coverFor(id: string) {
 }
 
 const colCache = new Map<string, { at: number; body: { collections: NftCollection[]; page: number; pages: number; total: number } }>();
+
+export const FEATURED_SEAL_COLLECTIONS: NftCollection[] = [
+  {
+    name: "SEAL on XRP",
+    issuer: "rst9Sq8mVxK8b7BbgFs4VmnVtfm7N2qN4j",
+    taxon: 1,
+    volumeXrp: 0,
+    sales: 0,
+    floorXrp: 198.999,
+    supply: 0,
+    nftId: "",
+    verified: true,
+    image: "https://cdn.xrp.cafe/3c5d63351a66-43ec-af01-765b023167dc.webp",
+    slug: "seal-on-xrpl-cto",
+    biddsId: "",
+    sources: ["xrp.cafe"],
+  },
+  {
+    name: "SEAL: Unsealed",
+    issuer: "rUSdvkwdGnU8qpfRR2sa1h7JExzBi7fUHr",
+    taxon: 2,
+    volumeXrp: 0,
+    sales: 0,
+    floorXrp: 127,
+    supply: 0,
+    nftId: "",
+    verified: true,
+    image: "https://cdn.xrp.cafe/04d8d9337536-4d3d-8b79-e61a8e8b3e1d.webp",
+    slug: "seal-cto-scrolls",
+    biddsId: "",
+    sources: ["xrp.cafe"],
+  },
+];
+
+const featuredCache: { at: number; collections: NftCollection[] } = { at: 0, collections: [] };
+
+export const featuredNftCollections = createServerFn({ method: "GET" }).handler(async () => {
+  if (featuredCache.collections.length && Date.now() - featuredCache.at < 120_000) return { collections: featuredCache.collections };
+  const live = await Promise.all(FEATURED_SEAL_COLLECTIONS.map((row) => cafeBySlug(row.slug)));
+  const collections = FEATURED_SEAL_COLLECTIONS.map((fallback, index) => live[index] ?? fallback);
+  featuredCache.at = Date.now();
+  featuredCache.collections = collections;
+  return { collections };
+});
+
+async function cafeBySlug(slug: string) {
+  try {
+    const response = await fetch(`https://api.xrp.cafe/api/collection/${encodeURIComponent(slug)}`, {
+      headers: { accept: "application/json", "user-agent": "XRPLJungleDex/1.0", referer: `https://xrp.cafe/collection/${slug}` },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!response.ok) return null;
+    const json = (await response.json()) as unknown;
+    const row = Array.isArray(json) ? json[0] : json;
+    return fromCafe(row)[0] ?? null;
+  } catch {
+    return null;
+  }
+}
 
 function fromCafe(row: unknown): NftCollection[] {
   if (!row || typeof row !== "object") return [];
@@ -362,29 +425,67 @@ export const loadCollection = createServerFn({ method: "POST" })
   });
 
 export const loadHeld = createServerFn({ method: "POST" })
-  .validator((input: { account?: string }) => {
+  .validator((input: { account?: string; picker?: boolean; marker?: string }) => {
     const account = (input?.account ?? "").trim();
     if (!ADDR.test(account)) throw new Error("Bad account.");
-    return { account };
+    const marker = String(input?.marker ?? "").trim();
+    if (marker.length > 200) throw new Error("Bad page.");
+    return { account, picker: input?.picker === true, marker };
   })
   .handler(async ({ data }) => {
-    const listed = await ledger("account_nfts", { account: data.account, limit: 20, ledger_index: "validated" });
-    const rows = asArray(listed?.account_nfts);
-    const items = await Promise.all(
-      rows.map((row) =>
-        toItem({
-          nft_id: row.NFTokenID,
-          issuer: row.Issuer,
-          owner: data.account,
-          nft_taxon: row.NFTokenTaxon,
-          nft_serial: row.nft_serial,
-          uri: row.URI,
-          transfer_fee: row.TransferFee ?? row.transfer_fee,
-          is_burned: false,
-        }),
-      ),
-    );
-    return { items: items.filter((item): item is NftItem => item != null) };
+    if (!data.picker) {
+      const listed = await ledger("account_nfts", { account: data.account, limit: 20, ledger_index: "validated" });
+      const items = await Promise.all(asArray(listed?.account_nfts).map((row) => toItem({ ...row, owner: data.account, uri: row.URI, nft_id: row.NFTokenID, issuer: row.Issuer, nft_taxon: row.NFTokenTaxon })));
+      return { items: items.filter((item): item is NftItem => item != null), marker: "", labels: [] as { key: string; name: string }[] };
+    }
+    const listed = await ledger("account_nfts", {
+      account: data.account,
+      limit: 400,
+      ledger_index: "validated",
+      ...(data.marker ? { marker: data.marker } : {}),
+    });
+    if (!listed || listed.error) throw new Error("Could not read the NFTs in this wallet.");
+    const items = asArray(listed.account_nfts)
+      .map((row) => heldShell(row, data.account))
+      .filter((item): item is NftItem => item != null);
+    const samples = new Map<string, string>();
+    for (const item of items) {
+      const key = `${item.issuer}:${item.taxon}`;
+      if (!samples.has(key)) samples.set(key, item.id);
+    }
+    const labeled = await labelSamples([...samples.entries()]);
+    const byKey = new Map(labeled.map((row) => [row.key, row]));
+    const ready = items.map((item) => {
+      const label = byKey.get(`${item.issuer}:${item.taxon}`);
+      const next = { ...item };
+      if (label?.name) {
+        next.collectionName = label.name;
+        if (label.image) next.collectionImage = label.image;
+        if (label.source === "cafe" || label.source === "xrpl") next.collectionSource = label.source;
+      }
+      if (label && label.sampleId === item.id) {
+        if (!next.image && label.sampleImage) next.image = label.sampleImage;
+        if (!next.name && label.sampleName) next.name = label.sampleName;
+      }
+      return next;
+    });
+    const marker = typeof listed?.marker === "string" ? listed.marker.slice(0, 200) : "";
+    return {
+      items: ready,
+      marker,
+      labels: labeled.filter((row) => row.name).map((row) => ({ key: row.key, name: row.name })),
+    };
+  });
+
+export const loadHeldArt = createServerFn({ method: "POST" })
+  .validator((input: { ids?: string[]; quick?: boolean }) => {
+    const ids = [...new Set((Array.isArray(input?.ids) ? input.ids : []).map((id) => String(id ?? "").trim().toUpperCase()).filter((id) => NFT_ID.test(id)))].slice(0, 24);
+    if (!ids.length) throw new Error("No NFTs.");
+    return { ids, quick: input?.quick !== false };
+  })
+  .handler(async ({ data }) => {
+    const art = await pool(data.ids, data.quick ? 12 : 6, (id) => heldArt(id, data.quick));
+    return { art };
   });
 
 export const loadNft = createServerFn({ method: "POST" })
@@ -400,6 +501,146 @@ export const loadNft = createServerFn({ method: "POST" })
     return { item };
   });
 
+export const findCollectionNft = createServerFn({ method: "POST" })
+  .validator((input: { issuer?: string; taxon?: string; slug?: string; biddsId?: string; query?: string }) => {
+    const issuer = String(input?.issuer ?? "").trim();
+    const taxonText = String(input?.taxon ?? "").trim();
+    const query = String(input?.query ?? "").trim().slice(0, 500);
+    if (!ADDR.test(issuer) || !/^\d+$/.test(taxonText)) throw new Error("Bad collection.");
+    const taxon = Number(taxonText);
+    if (taxon > 0xffffffff) throw new Error("Bad collection.");
+    const slug = String(input?.slug ?? "").trim().slice(0, 80);
+    if (slug && !/^[A-Za-z0-9-]+$/.test(slug)) throw new Error("Bad collection.");
+    const biddsId = String(input?.biddsId ?? "").replace(/\D/g, "").slice(0, 16);
+    if (!query) throw new Error("Paste a link to the NFT, or its number in this collection.");
+    return { issuer, taxon, slug, biddsId, query };
+  })
+  .handler(async ({ data }) => {
+    const parsed = readNftQuery(data.query);
+    if (!parsed.id && parsed.number == null) throw new Error("Paste a link to the NFT, or its number in this collection.");
+    if (parsed.id) {
+      const item = await openFound(parsed.id);
+      if (!item) throw new Error("That NFT is not on the ledger.");
+      if (!sameCollection(item, data.issuer, data.taxon)) throw new Error("That NFT is not in this collection.");
+      return { items: [item] };
+    }
+    const number = parsed.number ?? 0;
+    const biddsId = data.biddsId || (await resolveBidds(data.slug, data.issuer));
+    let ids = await biddsIdsByNumber(biddsId, number);
+    if (!ids.length) ids = await ledgerIdsByNumber(data.issuer, data.taxon, number);
+    if (!ids.length) throw new Error("No NFT with that number is in this collection.");
+    const opened = await pool(ids.slice(0, 6), 4, openFound);
+    const items = opened.filter((item): item is NftItem => item != null && sameCollection(item, data.issuer, data.taxon));
+    if (!items.length) throw new Error("No NFT with that number is in this collection.");
+    return { items };
+  });
+
+function sameCollection(item: NftItem, issuer: string, taxon: number) {
+  return item.issuer === issuer && item.taxon === taxon;
+}
+
+function readNftQuery(raw: string): { id: string; number: number | null } {
+  const text = raw.trim().slice(0, 500);
+  const idMatch = text.toUpperCase().match(/[A-F0-9]{64}/);
+  if (idMatch && NFT_ID.test(idMatch[0])) return { id: idMatch[0], number: null };
+  const bare = text.match(/^#?\s*(\d{1,9})$/);
+  if (bare) return { id: "", number: Number(bare[1]) };
+  let tailSource = text;
+  try {
+    const url = new URL(text);
+    tailSource = `${url.pathname}${url.search}`;
+  } catch {
+    /* A name or a number, not a link. */
+  }
+  const parts = tailSource.split(/[/?#=&_\s-]+/).filter(Boolean);
+  const tail = parts[parts.length - 1] ?? "";
+  if (/^\d{1,9}$/.test(tail) && Number(tail) > 0) return { id: "", number: Number(tail) };
+  return { id: "", number: trailingNumber(text) };
+}
+
+function trailingNumber(label: string) {
+  const stem = label.trim().replace(/\.[a-z0-9]{1,5}$/i, "");
+  const match = stem.match(/(?:^|[^0-9])(\d{1,9})$/);
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+async function openFound(id: string) {
+  const info = await clio("nft_info", { nft_id: id, ledger_index: "validated" });
+  if (!info || info.error || info.is_burned) return null;
+  const item = await toItem(info);
+  if (!item) return null;
+  const cafe = await cafeNft(id);
+  if (!cafe) return item;
+  return {
+    ...item,
+    name: item.name || cafe.name,
+    image: item.image || cafe.image,
+    valueXrp: item.valueXrp || cafe.valueXrp,
+    rarityRank: item.rarityRank || cafe.rarityRank,
+  };
+}
+
+async function biddsIdsByNumber(biddsId: string, number: number) {
+  if (!biddsId) return [] as string[];
+  const ids: string[] = [];
+  try {
+    for (let page = 1; page <= 2 && ids.length < 6; page += 1) {
+      const params = new URLSearchParams({ page: String(page), per_page: "100", search: String(number) });
+      params.set("filters[collections]", biddsId);
+      const response = await fetch(`https://api.bidds.com/api/nfts?${params}`, {
+        headers: { accept: "application/json", origin: "https://bidds.com", referer: "https://bidds.com/", "user-agent": "XRPLJungleDex/1.0" },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!response.ok) return ids;
+      const json = (await response.json()) as { data?: unknown; meta?: { last_page?: number } };
+      if (!Array.isArray(json.data)) return ids;
+      for (const row of json.data) {
+        if (!row || typeof row !== "object") continue;
+        const rec = row as Record<string, unknown>;
+        const id = String(rec.token_id ?? "").toUpperCase();
+        const name = typeof rec.name === "string" ? rec.name : "";
+        if (NFT_ID.test(id) && trailingNumber(name) === number && !ids.includes(id)) ids.push(id);
+      }
+      const last = Number(json.meta?.last_page ?? page);
+      if (!Number.isFinite(last) || page >= last) break;
+    }
+  } catch {
+    return ids;
+  }
+  return ids;
+}
+
+async function ledgerIdsByNumber(issuer: string, taxon: number, number: number) {
+  let marker = "";
+  const serials: string[] = [];
+  for (let page = 0; page < 15; page += 1) {
+    const params: Record<string, unknown> = { issuer, nft_taxon: taxon, limit: 400, ledger_index: "validated" };
+    if (marker) params.marker = marker;
+    const result = await clio("nfts_by_issuer", params);
+    const rows = asArray(result?.nfts);
+    for (const row of rows) {
+      if (row.is_burned) continue;
+      const id = String(row.nft_id ?? "").toUpperCase();
+      if (!NFT_ID.test(id)) continue;
+      let file = decodeHex(String(row.uri ?? ""));
+      try {
+        file = decodeURIComponent(file);
+      } catch {
+        /* The URI is already plain text. */
+      }
+      const name = file.split("?")[0]?.split("/").pop() ?? "";
+      if (trailingNumber(name) === number) return [id];
+      if (Number(row.nft_serial) === number && !serials.includes(id)) serials.push(id);
+    }
+    const next = typeof result?.marker === "string" ? result.marker : "";
+    if (!next || next === marker || rows.length === 0) break;
+    marker = next;
+  }
+  return serials.slice(0, 1);
+}
+
 const TX_HASH = /^[A-F0-9]{64}$/;
 
 export const recordNftSwap = createServerFn({ method: "POST" })
@@ -410,22 +651,26 @@ export const recordNftSwap = createServerFn({ method: "POST" })
   })
   .handler(async ({ data }) => {
     const tx = await waitTx(data.hash);
-    const parsed = parseSwapTx(tx);
-    if (!parsed) throw new Error("That transaction is not an NFT-for-NFT offer.");
-    const info = await clio("nft_info", { nft_id: parsed.toNft, ledger_index: "validated" });
+    const parsedList = tx?.TransactionType === "Batch" ? await rowsFromBatch(tx, data.hash) : parseSwapTx(tx) ? [parseSwapTx(tx)!] : [];
+    if (!parsedList.length) throw new Error("That transaction is not an NFT-for-NFT offer.");
+    const want = parsedList[0]?.toNft ?? "";
+    const info = await clio("nft_info", { nft_id: want, ledger_index: "validated" });
     const holder = String(info?.owner ?? info?.Owner ?? "");
-    if (ADDR.test(holder) && holder !== parsed.toAddress) throw new Error("The NFT you asked for is not held by that address.");
+    if (ADDR.test(holder) && parsedList.some((row) => row.toAddress !== holder)) throw new Error("The NFT you asked for is not held by that address.");
     const { getSql } = await import("@/lib/db");
     const sql = await getSql();
-    const id = crypto.randomUUID();
-    await sql`
-      insert into nft_swaps (id, from_address, from_nft, to_address, to_nft, offer_id)
-      values (${id}, ${parsed.fromAddress}, ${parsed.fromNft}, ${parsed.toAddress}, ${parsed.toNft}, ${parsed.offerId})
-      on conflict (offer_id) do nothing
-    `;
-    const rows = await sql<SwapRow>`select id, from_address, from_nft, to_address, to_nft, offer_id from nft_swaps where offer_id = ${parsed.offerId} limit 1`;
-    const swap = rows[0] ? asSwap(rows[0]) : { id, ...parsed };
-    return { swap };
+    const swaps: NftSwap[] = [];
+    for (const parsed of parsedList) {
+      const id = crypto.randomUUID();
+      await sql`
+        insert into nft_swaps (id, from_address, from_nft, to_address, to_nft, offer_id)
+        values (${id}, ${parsed.fromAddress}, ${parsed.fromNft}, ${parsed.toAddress}, ${parsed.toNft}, ${parsed.offerId})
+        on conflict (offer_id) do nothing
+      `;
+      const rows = await sql<SwapRow>`select id, from_address, from_nft, to_address, to_nft, offer_id from nft_swaps where offer_id = ${parsed.offerId} limit 1`;
+      swaps.push(rows[0] ? asSwap(rows[0]) : { id, ...parsed });
+    }
+    return { swap: swaps[0], swaps };
   });
 
 export const listNftSwaps = createServerFn({ method: "POST" })
@@ -471,6 +716,41 @@ export const listNftSwaps = createServerFn({ method: "POST" })
     return { swaps };
   });
 
+export const assertNftTrade = createServerFn({ method: "POST" })
+  .validator((input: { holder?: string; from?: string; wantId?: string; legs?: { nftId?: string; offerId?: string }[] }) => {
+    const holder = String(input?.holder ?? "").trim();
+    const from = String(input?.from ?? "").trim();
+    const wantId = String(input?.wantId ?? "").trim().toUpperCase();
+    const legs = Array.isArray(input?.legs) ? input.legs : [];
+    if (!ADDR.test(holder) || !ADDR.test(from) || holder === from) throw new Error("Bad trade.");
+    if (!NFT_ID.test(wantId)) throw new Error("Bad NFT.");
+    if (legs.length < 1 || legs.length > 6) throw new Error("This trade would not move every NFT, so it was not submitted.");
+    const clean = legs.map((leg) => {
+      const nftId = String(leg?.nftId ?? "").trim().toUpperCase();
+      const offerId = String(leg?.offerId ?? "").trim().toUpperCase();
+      if (!NFT_ID.test(nftId) || !NFT_ID.test(offerId) || nftId === wantId) throw new Error("Bad NFT.");
+      return { nftId, offerId };
+    });
+    if (new Set(clean.map((leg) => leg.nftId)).size !== clean.length) throw new Error("Bad trade.");
+    return { holder, from, wantId, legs: clean };
+  })
+  .handler(async ({ data }) => {
+    const info = await clio("nft_info", { nft_id: data.wantId, ledger_index: "validated" });
+    const owner = String(info?.owner ?? info?.Owner ?? "");
+    if (owner !== data.holder) throw new Error("You no longer hold the NFT they asked for. Nothing was submitted.");
+    const buys = await offers("nft_buy_offers", data.wantId, false);
+    const fee = buys.find((bid) => bid.owner === data.from && bid.destination === data.holder && bid.drops === TRADE_FEE_DROPS);
+    if (!fee) throw new Error("Your NFT cannot move to them in this trade, so nothing was submitted.");
+    for (const leg of data.legs) {
+      const sells = await sellOffers(leg.nftId);
+      const hit = sells?.find((offer) => offer.id === leg.offerId);
+      if (!hit || hit.drops !== "0" || hit.destination !== data.holder || hit.owner !== data.from) {
+        throw new Error("One of the offered NFTs cannot move, so nothing was submitted.");
+      }
+    }
+    return { feeId: fee.id };
+  });
+
 type SwapRow = { id: string; from_address: string; from_nft: string; to_address: string; to_nft: string; offer_id: string };
 
 function asSwap(row: SwapRow): NftSwap {
@@ -504,6 +784,78 @@ function txBody(result: Record<string, unknown> | null) {
   return result;
 }
 
+async function rowsFromBatch(outer: Record<string, unknown>, outerHash: string) {
+  const fromAddress = String(outer.Account ?? "");
+  if (!ADDR.test(fromAddress)) return [];
+  const inners = await batchInners(outerHash, fromAddress, outer);
+  let want = "";
+  let dest = "";
+  const sells: Array<{ fromAddress: string; fromNft: string; toAddress: string; toNft: string; offerId: string }> = [];
+  for (const inner of inners) {
+    if (inner.TransactionType !== "NFTokenCreateOffer") continue;
+    const flags = Number(inner.Flags ?? 0);
+    const amount = String(inner.Amount ?? "");
+    const nft = String(inner.NFTokenID ?? "").toUpperCase();
+    const destination = String(inner.Destination ?? "");
+    if ((flags & 1) === 0 && amount === "200000" && NFT_ID.test(nft) && ADDR.test(destination)) {
+      want = nft;
+      dest = destination;
+      continue;
+    }
+    const memo = parseSwapTx(inner);
+    if (memo && memo.fromAddress === fromAddress) {
+      sells.push(memo);
+      continue;
+    }
+    const offerId = createdOfferId(inner.meta);
+    if ((flags & 1) === 1 && amount === "0" && offerId && NFT_ID.test(nft) && ADDR.test(destination)) {
+      sells.push({ fromAddress, fromNft: nft, toAddress: destination, toNft: "", offerId });
+    }
+  }
+  if (!want || !dest || !sells.length) return [];
+  return sells.filter((row) => row.toAddress === dest && row.fromNft !== want).map((row) => ({ ...row, toNft: want }));
+}
+
+async function batchInners(outerHash: string, account: string, outer: Record<string, unknown>) {
+  const embedded = embeddedInnerHashes(outer);
+  if (embedded.length) {
+    const bodies: Record<string, unknown>[] = [];
+    for (const hash of embedded) {
+      try {
+        bodies.push(await waitTx(hash));
+      } catch {
+        /* The outer transaction can still list the inners through account history. */
+      }
+    }
+    if (bodies.length) return bodies;
+  }
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const result = await ledger("account_tx", { account, binary: false, limit: 20, forward: false });
+    const found: Record<string, unknown>[] = [];
+    for (const row of asArray(result?.transactions)) {
+      const source = ((row.tx_json ?? row.tx ?? {}) as Record<string, unknown>) ?? {};
+      if (String(source.ParentBatchID ?? "").toUpperCase() !== outerHash) continue;
+      const meta = (row.meta ?? source.meta) as { TransactionResult?: string } | undefined;
+      if (meta?.TransactionResult && meta.TransactionResult !== "tesSUCCESS") continue;
+      found.push({ ...source, meta: row.meta ?? source.meta, validated: true });
+    }
+    if (found.length) return found;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+  return [];
+}
+
+function embeddedInnerHashes(outer: Record<string, unknown>) {
+  const raw = outer.RawTransactions;
+  if (!Array.isArray(raw)) return [];
+  const hashes: string[] = [];
+  for (const row of raw) {
+    const hash = String((row as { RawTransaction?: { hash?: unknown } })?.RawTransaction?.hash ?? "").toUpperCase();
+    if (TX_HASH.test(hash)) hashes.push(hash);
+  }
+  return hashes;
+}
+
 function parseSwapTx(tx: Record<string, unknown> | null) {
   if (!tx || tx.TransactionType !== "NFTokenCreateOffer") return null;
   const flags = Number(tx.Flags ?? 0);
@@ -524,7 +876,7 @@ function memoNft(memos: unknown) {
     if (!row || typeof row !== "object") continue;
     const memo = (row as { Memo?: Record<string, unknown> }).Memo;
     if (!memo) continue;
-    if (memoText(memo.MemoType).toLowerCase() !== "nft-swap") continue;
+    if (memoText(memo.MemoType).toLowerCase() !== "nft-swap" && memoText(memo.MemoType).toLowerCase() !== "trade") continue;
     const data = memoText(memo.MemoData).toUpperCase();
     if (NFT_ID.test(data)) return data;
   }
@@ -868,6 +1220,170 @@ async function pool<T, R>(rows: T[], size: number, fn: (row: T) => Promise<R>) {
   return out;
 }
 
+const artCache = new Map<string, { name: string; image: string; collection: string }>();
+const labelCache = new Map<string, { at: number; name: string; image: string; source: "" | "cafe" | "xrpl" }>();
+let xrplPauseUntil = 0;
+
+type HeldLabel = {
+  key: string;
+  name: string;
+  image: string;
+  source: "" | "cafe" | "xrpl";
+  sampleId: string;
+  sampleName: string;
+  sampleImage: string;
+};
+
+async function labelSamples(samples: [string, string][]) {
+  const rows: HeldLabel[] = new Array(samples.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < samples.length) {
+      const current = cursor;
+      cursor += 1;
+      const pair = samples[current];
+      if (!pair) continue;
+      rows[current] = await oneLabel(pair[0], pair[1]);
+    }
+  }
+  const workers = Array.from({ length: Math.min(8, samples.length) }, () => worker());
+  await Promise.race([Promise.all(workers), new Promise((resolve) => setTimeout(resolve, 2500))]);
+  return rows.filter((row) => row != null);
+}
+
+async function oneLabel(key: string, id: string): Promise<HeldLabel> {
+  const cached = labelCache.get(key);
+  if (cached && Date.now() - cached.at < (cached.name ? 600_000 : 60_000)) {
+    return { key, name: cached.name, image: cached.image, source: cached.source, sampleId: id, sampleName: "", sampleImage: "" };
+  }
+  const art = await cafePick(id, 1500);
+  if (art?.collection) {
+    labelCache.set(key, { at: Date.now(), name: art.collection, image: art.image, source: "cafe" });
+    return { key, name: art.collection, image: art.image, source: "cafe", sampleId: id, sampleName: art.name, sampleImage: art.image };
+  }
+  const split = key.split(":");
+  const issuer = split[0] ?? "";
+  const taxon = Number(split[1]);
+  const fallback = ADDR.test(issuer) && Number.isInteger(taxon) ? await xrplCollection(issuer, taxon) : { name: "", image: "", known: false };
+  if (fallback.name) {
+    labelCache.set(key, { at: Date.now(), name: fallback.name, image: fallback.image, source: "xrpl" });
+    return {
+      key,
+      name: fallback.name,
+      image: fallback.image,
+      source: "xrpl",
+      sampleId: id,
+      sampleName: art?.name ?? "",
+      sampleImage: art?.image ?? "",
+    };
+  }
+  if (art && fallback.known) labelCache.set(key, { at: Date.now(), name: "", image: "", source: "" });
+  return { key, name: "", image: "", source: "", sampleId: id, sampleName: art?.name ?? "", sampleImage: art?.image ?? "" };
+}
+
+async function xrplCollection(issuer: string, taxon: number) {
+  const key = `${issuer}:${taxon}`;
+  const hit = labelCache.get(key);
+  if (hit && Date.now() - hit.at < (hit.name ? 600_000 : 60_000)) return { name: hit.name, image: hit.image, known: true };
+  if (Date.now() < xrplPauseUntil) return { name: "", image: "", known: false };
+  try {
+    const response = await fetch(`https://api.xrpl.to/v1/nft/collections/${issuer}:${taxon}?lightweight=true`, {
+      headers: { accept: "application/json", "user-agent": "XRPLJungleDex/1.0" },
+      signal: AbortSignal.timeout(1200),
+    });
+    if (response.status === 429) {
+      xrplPauseUntil = Date.now() + 60_000;
+      return { name: "", image: "", known: false };
+    }
+    if (!response.ok) return { name: "", image: "", known: true };
+    const json = (await response.json()) as Record<string, unknown>;
+    const nested = json.collection && typeof json.collection === "object" ? (json.collection as Record<string, unknown>) : json;
+    const name = typeof nested.name === "string" ? nested.name.slice(0, 80) : "";
+    const logo = typeof nested.logoImage === "string" ? nested.logoImage : "";
+    const image = logo && !logo.includes("/") ? `https://api.xrpl.to/v1/nft-collection-thumb/${encodeURIComponent(logo)}` : "";
+    return { name, image, known: true };
+  } catch {
+    return { name: "", image: "", known: false };
+  }
+}
+
+function nftSerial(id: string, raw: unknown) {
+  const fromRow = Number(raw);
+  if (Number.isInteger(fromRow) && fromRow > 0) return fromRow;
+  const n = Number.parseInt(id.slice(-8), 16);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function heldShell(row: Record<string, unknown>, owner: string): NftItem | null {
+  const id = String(row.NFTokenID ?? "").toUpperCase();
+  if (!NFT_ID.test(id)) return null;
+  const uri = gateway(decodeHex(String(row.URI ?? "")));
+  const direct = /\.(png|jpe?g|gif|webp|svg)(\?|$)/i.test(uri.split("#")[0]) ? uri : "";
+  const taxon = Number(row.NFTokenTaxon ?? 0);
+  return {
+    id,
+    issuer: String(row.Issuer ?? ""),
+    owner,
+    taxon: Number.isFinite(taxon) ? taxon : 0,
+    serial: nftSerial(id, row.nft_serial),
+    name: "",
+    image: direct,
+    royaltyPct: Number(row.TransferFee ?? row.transfer_fee ?? 0) / 1000,
+    sell: null,
+    bids: [],
+    yours: [],
+    valueXrp: 0,
+    rarityRank: 0,
+  };
+}
+
+async function cafePick(id: string, timeout = 3500) {
+  const hit = artCache.get(id);
+  if (hit) return hit;
+  try {
+    const response = await fetch(`https://api.xrp.cafe/api/nft/${id}`, {
+      headers: { accept: "application/json", referer: "https://xrp.cafe/", "user-agent": "XRPLJungleDex/1.0" },
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (!response.ok) return null;
+    const json = (await response.json()) as { nft?: Record<string, unknown> };
+    const nft = json.nft;
+    if (!nft) return null;
+    const body = {
+      name: typeof nft.item_name === "string" ? nft.item_name.slice(0, 80) : "",
+      image: firstArt(nft.media_url_sm, nft.media_url, nft.original_media_url),
+      collection: typeof nft.collection_name === "string" ? nft.collection_name.slice(0, 80) : "",
+    };
+    if (body.image || body.name || body.collection) artCache.set(id, body);
+    return body;
+  } catch {
+    return null;
+  }
+}
+
+async function heldArt(id: string, quick: boolean) {
+  const hit = artCache.get(id);
+  if (hit?.image) return { id, name: hit.name, image: hit.image, collection: hit.collection };
+  const cafe = hit ?? (await cafePick(id));
+  if (quick || cafe?.image) return { id, name: cafe?.name ?? "", image: cafe?.image ?? "", collection: cafe?.collection ?? "" };
+  try {
+    const response = await fetch("https://xrplcluster.com", {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": "XRPLJungleDex/1.0" },
+      body: JSON.stringify({ method: "nft_info", params: [{ nft_id: id, ledger_index: "validated" }] }),
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!response.ok) return { id, name: cafe?.name ?? "", image: "", collection: cafe?.collection ?? "" };
+    const json = (await response.json()) as { result?: { uri?: unknown } };
+    const meta = await readMeta(decodeHex(String(json.result?.uri ?? "")));
+    const body = { name: meta.name || cafe?.name || "", image: meta.image, collection: cafe?.collection ?? "" };
+    if (body.image || body.name) artCache.set(id, body);
+    return { id, ...body };
+  } catch {
+    return { id, name: cafe?.name ?? "", image: "", collection: cafe?.collection ?? "" };
+  }
+}
+
 async function toItem(row: Record<string, unknown>): Promise<NftItem | null> {
   const id = String(row.nft_id ?? row.NFTokenID ?? "").toUpperCase();
   if (!NFT_ID.test(id)) return null;
@@ -983,3 +1499,351 @@ async function rpc(hosts: string[], method: string, params: Record<string, unkno
   }
   return null;
 }
+
+const RIPPLE_EPOCH = 946684800;
+const MASTER_OFF = 0x00100000;
+
+export type NftTrade = {
+  id: string;
+  fromAddress: string;
+  toAddress: string;
+  toNft: string;
+  wantIds: string[];
+  giveIds: string[];
+  expiration: number;
+};
+
+type TradeRow = {
+  id: string;
+  from_address: string;
+  to_address: string;
+  to_nft: string;
+  give_ids: string;
+  from_sequence: number;
+  to_sequence: number;
+  expiration: number;
+  batch_json: string;
+};
+
+function asTrade(row: TradeRow): NftTrade {
+  const wantIds = row.to_nft.split(",").map((id) => id.trim()).filter(Boolean);
+  return {
+    id: row.id,
+    fromAddress: row.from_address,
+    toAddress: row.to_address,
+    toNft: wantIds[0] ?? "",
+    wantIds,
+    giveIds: row.give_ids.split(",").filter(Boolean),
+    expiration: Number(row.expiration),
+  };
+}
+
+async function nftOwner(id: string) {
+  const info = await clio("nft_info", { nft_id: id, ledger_index: "validated" });
+  return String(info?.owner ?? info?.Owner ?? "");
+}
+
+async function accountRoot(address: string) {
+  const result = await ledger("account_info", { account: address, ledger_index: "validated" });
+  const data = result?.account_data as Record<string, unknown> | undefined;
+  if (!data || !Number.isInteger(Number(data.Sequence))) return null;
+  return {
+    sequence: Number(data.Sequence),
+    balance: BigInt(String(data.Balance ?? "0")),
+    regularKey: typeof data.RegularKey === "string" ? data.RegularKey : "",
+    masterDisabled: (Number(data.Flags ?? 0) & MASTER_OFF) === MASTER_OFF,
+  };
+}
+
+async function rippleClock() {
+  const result = await ledger("ledger", { ledger_index: "validated" });
+  const body = (result?.ledger ?? null) as Record<string, unknown> | null;
+  const close = Number(body?.close_time ?? 0);
+  const index = Number(body?.ledger_index ?? result?.ledger_index ?? 0);
+  return {
+    close: Number.isInteger(close) && close > 0 ? close : Math.floor(Date.now() / 1000) - RIPPLE_EPOCH,
+    index: Number.isInteger(index) ? index : 0,
+  };
+}
+
+async function outerFee(innerCount: number) {
+  const result = await ledger("fee", {});
+  const drops = result?.drops as { open_ledger_fee?: string; base_fee?: string } | undefined;
+  const base = BigInt(drops?.open_ledger_fee || drops?.base_fee || "10");
+  const need = base * BigInt(2 + innerCount + 1) * 2n;
+  if (need <= 0n || need > 200_000n) throw new Error("The network fee is too high for this trade. Nothing was submitted.");
+  return need.toString();
+}
+
+async function ownersMatch(holder: string, initiator: string, wantIds: string[], giveIds: string[]) {
+  const owners = await Promise.all([...wantIds, ...giveIds].map((id) => nftOwner(id)));
+  for (let i = 0; i < wantIds.length; i += 1) {
+    if (owners[i] !== holder) return "One of the NFTs on their side cannot move, so nothing was submitted.";
+  }
+  for (let i = 0; i < giveIds.length; i += 1) {
+    if (owners[wantIds.length + i] !== initiator) return "One of the offered NFTs cannot move, so nothing was submitted.";
+  }
+  return "";
+}
+
+function tradeIds(ids: string[]) {
+  const clean = ids.map((id) => id.toUpperCase());
+  if (clean.length < 1 || clean.length > 2 || clean.some((id) => !NFT_ID.test(id))) {
+    throw new Error("Only 1 for 1, 2 for 1, and 1 for 2 trades are allowed.");
+  }
+  if (new Set(clean).size !== clean.length) throw new Error("Bad trade.");
+  return clean;
+}
+
+function tradeShapeOk(give: number, want: number) {
+  return (want === 1 && (give === 1 || give === 2)) || (give === 1 && want === 2);
+}
+
+export const openAtomicTrade = createServerFn({ method: "POST" })
+  .validator((input: { holder?: string; wantId?: string; wantIds?: string[]; giveIds?: string[] }) => {
+    const holder = String(input?.holder ?? "").trim();
+    const listed = Array.isArray(input?.wantIds) ? input.wantIds.map((id) => String(id ?? "")) : [];
+    const single = String(input?.wantId ?? "").trim();
+    const wantIds = tradeIds(listed.length ? listed : single ? [single] : []);
+    const giveIds = tradeIds(Array.isArray(input?.giveIds) ? input.giveIds.map((id) => String(id ?? "")) : []);
+    if (!ADDR.test(holder) || !tradeShapeOk(giveIds.length, wantIds.length) || wantIds.some((id) => giveIds.includes(id))) {
+      throw new Error("Only 1 for 1, 2 for 1, and 1 for 2 trades are allowed.");
+    }
+    return { holder, wantIds, giveIds };
+  })
+  .handler(async ({ data }) => {
+    const { tradeSigner, pushTradeLock } = await import("@/lib/xaman-session.server");
+    const { buildAtomicTrade, LOCK_SECONDS } = await import("@/lib/nft-atomic");
+    const initiator = await tradeSigner();
+    if (initiator === data.holder) throw new Error("You already hold the NFT you asked for.");
+    const owned = await ownersMatch(data.holder, initiator, data.wantIds, data.giveIds);
+    if (owned) throw new Error(owned);
+    const from = await accountRoot(initiator);
+    const to = await accountRoot(data.holder);
+    if (!from || !to) throw new Error("Could not read a wallet sequence. Nothing was submitted.");
+    if (from.balance < 400_000n) throw new Error("This wallet does not have the 0.2 XRP desk fee. Nothing was submitted.");
+    const clock = await rippleClock();
+    const trade = buildAtomicTrade({
+      initiator,
+      holder: data.holder,
+      giveIds: data.giveIds,
+      wantIds: data.wantIds,
+      initiatorSequence: from.sequence,
+      holderSequence: to.sequence,
+      expiration: clock.close + LOCK_SECONDS,
+    });
+    const batch = trade.batches[0];
+    if (!batch || trade.batches.length !== 1) throw new Error("This trade cannot fit in one transaction.");
+    const opened = await pushTradeLock(
+      batch as Record<string, unknown>,
+      "Lock this NFT trade. Nothing moves until the other wallet signs the same transaction. 0.2 XRP goes from you to the desk. If any NFT cannot move, nothing moves.",
+    );
+    return { steps: [{ uuid: opened.uuid, url: opened.url }], uuid: opened.uuid, url: opened.url };
+  });
+
+export const finishAtomicTrade = createServerFn({ method: "POST" })
+  .validator((input: { uuid?: string; uuids?: string[] }) => {
+    const raw = Array.isArray(input?.uuids) && input.uuids.length ? input.uuids : [input?.uuid];
+    const uuids = raw.map((id) => String(id ?? "").trim());
+    if (uuids.length < 1 || uuids.length > 3 || uuids.some((id) => !/^[0-9a-f-]{36}$/i.test(id))) throw new Error("Bad sign request.");
+    return { uuids };
+  })
+  .handler(async ({ data }) => {
+    const { tradeLockHex, tradeSigner } = await import("@/lib/xaman-session.server");
+    const hexes: string[] = [];
+    for (const uuid of data.uuids) {
+      const signed = await tradeLockHex(uuid);
+      if (signed.rejected) return { ready: false, rejected: true, id: "", signed: hexes.length };
+      if (!signed.hex) return { ready: false, rejected: false, id: "", signed: hexes.length };
+      hexes.push(signed.hex);
+    }
+    const { decode } = await import("ripple-binary-codec");
+    const { readAtomicTrade, signerOwnsKey } = await import("@/lib/nft-atomic");
+    const decoded: unknown[] = [];
+    for (const hex of hexes) {
+      try {
+        decoded.push(decode(hex));
+      } catch {
+        throw new Error("Xaman signed, but the lock could not be read. Nothing was posted.");
+      }
+    }
+    const parts = readAtomicTrade(decoded);
+    if (!parts) throw new Error("That signature is not a locked trade. Nothing was posted.");
+    const initiator = await tradeSigner();
+    if (parts.initiator !== initiator) throw new Error("That lock is for a different wallet. Nothing was posted.");
+    const from = await accountRoot(initiator);
+    const to = await accountRoot(parts.holder);
+    if (!from || !to) throw new Error("Could not read a wallet sequence. Nothing was posted.");
+    if (!signerOwnsKey(parts.pub, initiator, from.regularKey, from.masterDisabled)) {
+      throw new Error("Xaman signed with a key this account does not use. Nothing was posted.");
+    }
+    if (from.sequence !== parts.initiatorSequence || to.sequence !== parts.holderSequence) {
+      throw new Error("A wallet sent another transaction, so this lock no longer matches. Nothing was posted.");
+    }
+    const clock = await rippleClock();
+    if (parts.expiration < clock.close + 60) throw new Error("This lock has ended. Nothing was posted.");
+    const owned = await ownersMatch(parts.holder, initiator, parts.wantIds, parts.giveIds);
+    if (owned) throw new Error(owned);
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    const giveIds = parts.giveIds.join(",");
+    const wantIds = parts.wantIds.join(",");
+    const existing = await sql<TradeRow>`
+      select id, from_address, to_address, to_nft, give_ids, from_sequence, to_sequence, expiration, batch_json
+      from nft_trades
+      where from_address = ${initiator} and to_address = ${parts.holder} and to_nft = ${wantIds}
+        and give_ids = ${giveIds} and from_sequence = ${parts.initiatorSequence} and to_sequence = ${parts.holderSequence}
+      limit 1
+    `;
+    if (existing[0]) return { ready: true, rejected: false, id: existing[0].id, signed: hexes.length };
+    const stored = decoded.map((row) => {
+      const tx = row as Record<string, unknown>;
+      return {
+        TransactionType: "Batch",
+        Account: tx.Account,
+        Sequence: tx.Sequence,
+        Flags: tx.Flags,
+        RawTransactions: tx.RawTransactions,
+        BatchSigners: tx.BatchSigners,
+      };
+    });
+    const id = crypto.randomUUID();
+    await sql`
+      insert into nft_trades (id, from_address, to_address, to_nft, give_ids, from_sequence, to_sequence, expiration, batch_json)
+      values (${id}, ${initiator}, ${parts.holder}, ${wantIds}, ${giveIds}, ${parts.initiatorSequence}, ${parts.holderSequence}, ${parts.expiration}, ${JSON.stringify(stored.length === 1 ? stored[0] : stored)})
+    `;
+    return { ready: true, rejected: false, id, signed: hexes.length };
+  });
+
+export const listAtomicTrades = createServerFn({ method: "POST" })
+  .validator((input: { account?: string; nftId?: string }) => {
+    const account = String(input?.account ?? "").trim();
+    const nftId = String(input?.nftId ?? "").trim().toUpperCase();
+    if (account && !ADDR.test(account)) throw new Error("Bad account.");
+    if (nftId && !NFT_ID.test(nftId)) throw new Error("Bad NFT.");
+    if (!account && !nftId) throw new Error("Nothing to look up.");
+    return { account, nftId };
+  })
+  .handler(async ({ data }) => {
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    const now = Math.floor(Date.now() / 1000) - RIPPLE_EPOCH;
+    await sql`delete from nft_trades where expiration < ${now}`;
+    const rows = data.account
+      ? await sql<TradeRow>`
+          select id, from_address, to_address, to_nft, give_ids, from_sequence, to_sequence, expiration, batch_json
+          from nft_trades
+          where from_address = ${data.account} or to_address = ${data.account}
+            or (${data.nftId} <> '' and (to_nft like ${"%" + data.nftId + "%"} or give_ids like ${"%" + data.nftId + "%"}))
+          order by created_at desc
+          limit 30
+        `
+      : await sql<TradeRow>`
+          select id, from_address, to_address, to_nft, give_ids, from_sequence, to_sequence, expiration, batch_json
+          from nft_trades
+          where to_nft like ${"%" + data.nftId + "%"} or give_ids like ${"%" + data.nftId + "%"}
+          order by created_at desc
+          limit 30
+        `;
+    const trades = rows.map(asTrade).filter((row) => !data.nftId || row.wantIds.includes(data.nftId) || row.giveIds.includes(data.nftId));
+    return { trades };
+  });
+
+export const claimAtomicTrade = createServerFn({ method: "POST" })
+  .validator((input: { id?: string; holder?: string }) => {
+    const id = String(input?.id ?? "").trim();
+    const holder = String(input?.holder ?? "").trim();
+    if (!/^[0-9a-f-]{36}$/i.test(id) || !ADDR.test(holder)) throw new Error("Bad trade.");
+    return { id, holder };
+  })
+  .handler(async ({ data }) => {
+    const { getSql } = await import("@/lib/db");
+    const { describeTradeBatch, withSubmitFields } = await import("@/lib/nft-atomic");
+    const sql = await getSql();
+    const rows = await sql<TradeRow>`
+      select id, from_address, to_address, to_nft, give_ids, from_sequence, to_sequence, expiration, batch_json
+      from nft_trades where id = ${data.id} limit 1
+    `;
+    const row = rows[0];
+    if (!row || row.to_address !== data.holder) throw new Error("That trade is not for this wallet. Nothing was submitted.");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.batch_json);
+    } catch {
+      throw new Error("This lock can no longer be read. Nothing was submitted.");
+    }
+    const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
+    if (list.length !== 1) throw new Error("This lock can no longer be read. Nothing was submitted.");
+    const part = describeTradeBatch(list[0]);
+    const batch = list[0];
+    if (!part || part.kind !== "settlement" || part.holder !== data.holder || !batch || typeof batch !== "object" || Array.isArray(batch)) {
+      throw new Error("This lock can no longer be read. Nothing was submitted.");
+    }
+    const body = batch as Record<string, unknown>;
+    const innerCount = Array.isArray(body.RawTransactions) ? body.RawTransactions.length : 0;
+    if (innerCount < 2 || innerCount > 8) throw new Error("This lock can no longer be read. Nothing was submitted.");
+    const from = await accountRoot(part.initiator);
+    const to = await accountRoot(part.holder);
+    if (!from || !to) throw new Error("Could not read a wallet sequence. Nothing was submitted.");
+    const clock = await rippleClock();
+    if (!clock.index || part.expiration < clock.close + 30) throw new Error("This lock has ended. Nothing was submitted.");
+    const owners = await Promise.all([...part.wantIds, ...part.giveIds].map((id) => nftOwner(id)));
+    const moved =
+      part.wantIds.every((_, n) => owners[n] === part.initiator) &&
+      part.giveIds.every((_, n) => owners[part.wantIds.length + n] === part.holder);
+    if (moved) return { done: true, txJson: "" };
+    if (from.sequence !== part.initiatorSequence || to.sequence !== part.holderSequence) {
+      throw new Error("A wallet sent another transaction, so this lock no longer matches. Nothing was submitted.");
+    }
+    if (part.wantIds.some((_, n) => owners[n] !== part.holder)) {
+      throw new Error("You no longer hold an NFT they asked for. Nothing was submitted.");
+    }
+    if (part.giveIds.some((_, n) => owners[part.wantIds.length + n] !== part.initiator)) {
+      throw new Error("One of the offered NFTs cannot move, so nothing was submitted.");
+    }
+    const fee = await outerFee(innerCount);
+    return { done: false, txJson: JSON.stringify(withSubmitFields(body, fee, clock.index + 250)) };
+  });
+
+export const confirmAtomicTrade = createServerFn({ method: "POST" })
+  .validator((input: { id?: string }) => {
+    const id = String(input?.id ?? "").trim();
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("Bad trade.");
+    return { id };
+  })
+  .handler(async ({ data }) => {
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    const rows = await sql<TradeRow>`
+      select id, from_address, to_address, to_nft, give_ids, from_sequence, to_sequence, expiration, batch_json
+      from nft_trades where id = ${data.id} limit 1
+    `;
+    const row = rows[0];
+    if (!row) return { settled: false };
+    const giveIds = row.give_ids.split(",").filter(Boolean);
+    const wantIds = row.to_nft.split(",").filter(Boolean);
+    for (const id of wantIds) {
+      if ((await nftOwner(id)) !== row.from_address) return { settled: false };
+    }
+    for (const id of giveIds) {
+      if ((await nftOwner(id)) !== row.to_address) return { settled: false };
+    }
+    await sql`delete from nft_trades where id = ${data.id}`;
+    return { settled: true };
+  });
+
+export const dropAtomicTrade = createServerFn({ method: "POST" })
+  .validator((input: { id?: string }) => {
+    const id = String(input?.id ?? "").trim();
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("Bad trade.");
+    return { id };
+  })
+  .handler(async ({ data }) => {
+    const { tradeSigner } = await import("@/lib/xaman-session.server");
+    const me = await tradeSigner();
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    await sql`delete from nft_trades where id = ${data.id} and from_address = ${me}`;
+    return { ok: true as const };
+  });
+

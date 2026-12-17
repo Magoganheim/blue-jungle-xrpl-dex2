@@ -93,8 +93,9 @@ export function bootTokenPrices() {
         return now - (token.poolAt ?? 0) > 8_000;
       })
       .sort((a, b) => {
-        if (a.issuer === "r4RyVdi2HTRM255khUszqnCNDA7CpfpexV") return -1;
-        if (b.issuer === "r4RyVdi2HTRM255khUszqnCNDA7CpfpexV") return 1;
+        const rank = (issuer: string) => (issuer === "r4RyVdi2HTRM255khUszqnCNDA7CpfpexV" || issuer === "r4pXXQzJ8soYSX4QKeeW4BzRQS1PCtVYLJ" ? 0 : 1);
+        const diff = rank(a.issuer) - rank(b.issuer);
+        if (diff !== 0) return diff;
         return (a.poolAt ?? 0) - (b.poolAt ?? 0);
       })
       .slice(0, 24);

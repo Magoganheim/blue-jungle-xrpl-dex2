@@ -100,13 +100,18 @@ export function rAddress(seed: number) {
 
 const SPECS: Omit<TokenMeta, "issuer">[] = [
   { symbol: "BLUE", name: "Blue", about: "Blue on the XRP Ledger. Price, market cap, and liquidity come from the XRP pool.", priceUsd: 0, change24h: 0, mcapUsd: 0, volume24hUsd: 0, liquidityUsd: 0, holders: 0, supply: 0, wallets24: 0, ageHours: -1, verified: false, major: false },
+  { symbol: "SEAL", name: "Seal", about: "Seal on the XRP Ledger. Price, market cap, and liquidity come from the XRP pool.", priceUsd: 0, change24h: 0, mcapUsd: 0, volume24hUsd: 0, liquidityUsd: 0, holders: 0, supply: 0, wallets24: 0, ageHours: -1, verified: false, major: false },
 ];
 
-export const TOKENS: TokenMeta[] = SPECS.map((t) =>
-  t.symbol === "BLUE"
-    ? { ...t, issuer: "r4RyVdi2HTRM255khUszqnCNDA7CpfpexV", currency: "424C554500000000000000000000000000000000", live: true }
-    : { ...t, issuer: rAddress(hash(`${t.symbol}-issuer`)) },
-);
+const FEATURED_ISSUERS: Record<string, { issuer: string; currency: string }> = {
+  BLUE: { issuer: "r4RyVdi2HTRM255khUszqnCNDA7CpfpexV", currency: "424C554500000000000000000000000000000000" },
+  SEAL: { issuer: "r4pXXQzJ8soYSX4QKeeW4BzRQS1PCtVYLJ", currency: "5345414C00000000000000000000000000000000" },
+};
+
+export const TOKENS: TokenMeta[] = SPECS.map((t) => {
+  const featured = FEATURED_ISSUERS[t.symbol];
+  return featured ? { ...t, ...featured, live: true } : { ...t, issuer: rAddress(hash(`${t.symbol}-issuer`)) };
+});
 
 export const MAINNET: TokenMeta[] = [
   {

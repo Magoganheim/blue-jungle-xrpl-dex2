@@ -17,7 +17,8 @@ import { bootSparks } from "@/lib/prints";
 import { bootLaunchRisk, armLaunchNotify } from "@/lib/launch-risk";
 import { ConnectPanel } from "@/components/dex/wallet-qr";
 import { TrendingTape } from "@/components/dex/markets";
-import { NftTrendTape } from "@/components/dex/nfts";
+import { NftThumb, NftTrendTape, queueNftOpen } from "@/components/dex/nfts";
+import { FEATURED_SEAL_COLLECTIONS, featuredNftCollections, type NftCollection } from "@/lib/nfts";
 import { WalletAssetList } from "@/components/dex/wallet-assets";
 import { useWalletAssets, watchWallet } from "@/lib/wallet-assets";
 import { TRADERS, bootLaunchRadar, getMeta, marketStore, useMarket, xrpChange, allTokens } from "@/lib/market";
@@ -92,14 +93,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 }
 
 function WalletHandoff() {
-  const [row, setRow] = useState<{ name: string; url: string; qr: boolean } | null>(null);
+  const [row, setRow] = useState<{ name: string; url: string; qr: boolean; note: string } | null>(null);
   const [image, setImage] = useState("");
   useEffect(() => {
     const on = (event: Event) => {
-      const detail = (event as CustomEvent<{ name?: string; url?: string; qr?: boolean }>).detail;
+      const detail = (event as CustomEvent<{ name?: string; url?: string; qr?: boolean; note?: string }>).detail;
       if (!detail?.name) return;
       setImage("");
-      setRow({ name: detail.name, url: detail.url ?? "", qr: detail.qr !== false });
+      setRow({ name: detail.name, url: detail.url ?? "", qr: detail.qr !== false, note: detail.note ?? "" });
     };
     const done = () => setRow(null);
     window.addEventListener("jungle-wallet", on);
@@ -131,6 +132,7 @@ function WalletHandoff() {
         <p className="mt-1 text-xs leading-relaxed text-mist">
           This site cannot move funds. Tap the button, then approve the request in {row.name}. Come back here when it is signed.
         </p>
+        {row.note ? <p className="mt-1 text-xs leading-relaxed text-mist">{row.note}</p> : null}
         {image ? (
           <div className="mx-auto mt-3 grid w-fit place-items-center bg-white p-3">
             <img src={image} width={220} height={220} alt={`${row.name} sign QR code`} />
@@ -351,7 +353,7 @@ function Header() {
           </div>
         </div>
       </div>
-      <BlueAd />
+      <FeaturedAd />
       <TrendingTape />
       <NftTrendTape />
       <AccountSheet open={menu} onClose={() => setMenu(false)} />
@@ -359,29 +361,84 @@ function Header() {
   );
 }
 
-function BlueAd() {
+const FEATURED = ["BLUE", "SEAL"] as const;
+
+function FeaturedAd() {
   const snap = useMarket();
-  const meta = getMeta("BLUE");
-  const quote = snap.quotes.BLUE;
-  const mcap = quote?.mcapUsd ?? meta?.mcapUsd ?? 0;
-  const change = quote?.change24h ?? meta?.change24h ?? 0;
-  const volumeKnown = quote?.volumeKnown === true;
-  const volumeUsd = volumeKnown ? (quote?.volume24hUsd ?? 0) : 0;
-  const volumeXrp = snap.xrpUsd > 0 && volumeUsd > 0 ? volumeUsd / snap.xrpUsd : 0;
+  const [collections, setCollections] = useState<NftCollection[]>(FEATURED_SEAL_COLLECTIONS);
+  useEffect(() => {
+    let on = true;
+    void featuredNftCollections()
+      .then((res) => {
+        if (on && res.collections.length) setCollections(res.collections);
+      })
+      .catch(() => undefined);
+    return () => {
+      on = false;
+    };
+  }, []);
+  const tokens = FEATURED.map((symbol) => {
+    const meta = getMeta(symbol);
+    const quote = snap.quotes[symbol];
+    const mcap = quote?.mcapUsd ?? meta?.mcapUsd ?? 0;
+    const change = quote?.change24h ?? meta?.change24h ?? 0;
+    const volumeKnown = quote?.volumeKnown === true;
+    const volumeUsd = volumeKnown ? (quote?.volume24hUsd ?? 0) : 0;
+    const volumeXrp = snap.xrpUsd > 0 && volumeUsd > 0 ? volumeUsd / snap.xrpUsd : 0;
+    return { kind: "token" as const, symbol, mcap, change, volumeXrp };
+  });
+  const nfts = collections.map((row) => ({ kind: "nft" as const, row }));
+  let strip = [...tokens, ...nfts];
+  while (strip.length < 6) strip = [...strip, ...tokens, ...nfts];
+  const loop = [...strip, ...strip];
   return (
-    <div className="border-t border-line bg-ice">
-      <div className="mx-auto flex max-w-5xl items-center gap-3 px-2 py-1 sm:gap-4 sm:px-4">
-        <TokenMark symbol="BLUE" className="size-7 text-[10px]" />
-        <span className="num text-xs font-medium">{formatCompactUsd(mcap)}</span>
-        <span className={cn("num text-xs font-medium", pctClass(change))}>{formatPct(change)}</span>
-        <span className="num text-xs font-medium">{volumeXrp > 0 ? `${formatAmt(volumeXrp)} XRP` : "—"}</span>
-        <Link
-          to="/token/$symbol"
-          params={{ symbol: "BLUE" }}
-          className="ml-auto inline-flex h-7 shrink-0 items-center bg-azure px-2.5 text-xs font-semibold text-ink"
-        >
-          Buy
-        </Link>
+    <div className="featured-bar bg-[#120e06]">
+      <div className="flex h-11 items-stretch overflow-hidden">
+        <div className="z-10 flex shrink-0 items-center whitespace-nowrap border-r border-[#e6c15a]/70 bg-[#1a1408] px-2 text-2xs font-semibold text-[#f6d36b]">
+          Featured
+        </div>
+        <div className="trend-tape min-w-0 flex-1">
+          <div className="trend-track flex h-full w-max items-center">
+            {loop.map((item, index) => {
+              const copy = index >= strip.length;
+              if (item.kind === "nft") {
+                const row = item.row;
+                return (
+                  <Link
+                    key={`${row.slug}-${index}`}
+                    to="/nfts"
+                    tabIndex={copy ? -1 : undefined}
+                    aria-hidden={copy || undefined}
+                    onClick={() => queueNftOpen(row)}
+                    className="featured-token mx-1.5 flex h-8 shrink-0 items-center gap-2 px-2 hover:bg-[#2a210c]"
+                  >
+                    <NftThumb image={row.image} fallback={row.name.slice(0, 2)} className="size-6" />
+                    <span className="max-w-32 truncate text-xs font-semibold">{row.name}</span>
+                    {row.floorXrp > 0 ? <span className="num text-xs font-medium">{formatXrp(row.floorXrp)} XRP</span> : null}
+                    {row.volumeXrp > 0 ? <span className="num text-xs font-medium">{formatAmt(row.volumeXrp)} XRP</span> : null}
+                  </Link>
+                );
+              }
+              return (
+                <Link
+                  key={`${item.symbol}-${index}`}
+                  to="/token/$symbol"
+                  params={{ symbol: item.symbol }}
+                  tabIndex={copy ? -1 : undefined}
+                  aria-hidden={copy || undefined}
+                  className="featured-token mx-1.5 flex h-8 shrink-0 items-center gap-2 px-2 hover:bg-[#2a210c]"
+                >
+                  <TokenMark symbol={item.symbol} className="size-6 text-[8px]" />
+                  <span className="text-xs font-semibold">{item.symbol}</span>
+                  <span className="num text-xs font-medium">{formatCompactUsd(item.mcap)}</span>
+                  <span className={cn("num text-xs font-medium", pctClass(item.change))}>{formatPct(item.change)}</span>
+                  <span className="num text-xs font-medium">{item.volumeXrp > 0 ? `${formatAmt(item.volumeXrp)} XRP` : "—"}</span>
+                  <span className="inline-flex h-6 shrink-0 items-center bg-azure px-2 text-xs font-semibold text-ink">Buy</span>
+                </Link>
+              );
+            })}
+          </div>
+        </div>
       </div>
     </div>
   );

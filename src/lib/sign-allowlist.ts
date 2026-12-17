@@ -1,4 +1,5 @@
-import { FEE_DEST } from "@/lib/fees";
+import { FEE_DEST, TRADE_FEE_DROPS } from "@/lib/fees";
+import { atomicSignatureOk, readAtomicBatch } from "@/lib/nft-atomic";
 
 const ACCOUNT = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 const DROPS = /^[0-9]{1,16}$/;
@@ -238,6 +239,12 @@ export function allowXamanTx(input: unknown, signer: string): Record<string, unk
   if (type === "NFTokenCreateOffer") return nftCreate(tx, owner);
   if (type === "NFTokenAcceptOffer") return nftAccept(tx, owner);
   if (type === "NFTokenCancelOffer") return nftCancel(tx, owner);
+  if (type === "AccountSet") {
+    if (Object.keys(tx).some((key) => key !== "TransactionType" && key !== "Account")) fail();
+    return { TransactionType: "AccountSet", Account: owner };
+  }
+  if (type === "Batch" && Array.isArray(tx.BatchSigners)) return allowAtomicLock(tx, owner);
+  if (type === "Batch") return allowTradeBatch(tx, owner);
 
   fail();
 }
@@ -266,6 +273,40 @@ function rippleExpiry(value: unknown) {
   return value;
 }
 
+function tradeMemo(value: unknown, offeredId: string) {
+  if (!Array.isArray(value) || value.length !== 1) fail();
+  const row = value[0];
+  if (!row || typeof row !== "object") fail();
+  const memo = (row as { Memo?: unknown }).Memo;
+  if (!memo || typeof memo !== "object") fail();
+  const body = memo as Record<string, unknown>;
+  if (Object.keys(body).some((key) => key !== "MemoType" && key !== "MemoData")) fail();
+  const type = memoPlain(body.MemoType).toLowerCase();
+  if (type !== "trade" && type !== "nft-swap") fail();
+  const data = memoPlain(body.MemoData).toUpperCase();
+  if (!NFT_ID.test(data) || data === offeredId) fail();
+  const label = type === "trade" ? "trade" : "nft-swap";
+  return [{ Memo: { MemoType: hexEncode(label), MemoData: hexEncode(data) } }];
+}
+
+function memoPlain(value: unknown) {
+  const raw = String(value ?? "");
+  if (/^[A-Fa-f0-9]+$/.test(raw) && raw.length % 2 === 0 && raw.length <= 256) {
+    let text = "";
+    for (let i = 0; i < raw.length; i += 2) text += String.fromCharCode(parseInt(raw.slice(i, i + 2), 16));
+    if (/^[\x20-\x7e]+$/.test(text)) return text;
+  }
+  if (/^[\x20-\x7e]{1,64}$/.test(raw)) return raw;
+  fail();
+}
+
+function hexEncode(text: string) {
+  return Array.from(text)
+    .map((ch) => ch.charCodeAt(0).toString(16).padStart(2, "0"))
+    .join("")
+    .toUpperCase();
+}
+
 function nftCreate(tx: Record<string, unknown>, owner: string) {
   const sell = tx.Flags === TF_SELL_NFT;
   if (tx.Flags != null && tx.Flags !== TF_SELL_NFT && tx.Flags !== 0) fail();
@@ -286,6 +327,10 @@ function nftCreate(tx: Record<string, unknown>, owner: string) {
   }
   if (destination) built.Destination = destination;
   if (tx.Expiration != null) built.Expiration = rippleExpiry(tx.Expiration);
+  if (tx.Memos != null) {
+    if (!(sell && destination && built.Amount === "0")) fail();
+    built.Memos = tradeMemo(tx.Memos, String(built.NFTokenID));
+  }
   return built;
 }
 
@@ -304,4 +349,98 @@ function nftAccept(tx: Record<string, unknown>, owner: string) {
 function nftCancel(tx: Record<string, unknown>, owner: string) {
   if (!Array.isArray(tx.NFTokenOffers) || tx.NFTokenOffers.length < 1 || tx.NFTokenOffers.length > 8) fail();
   return { TransactionType: "NFTokenCancelOffer", Account: owner, NFTokenOffers: tx.NFTokenOffers.map(nftId) };
+}
+
+const TF_BATCH_ALL = 0x00010000;
+const TF_BATCH_INNER = 0x40000000;
+
+function allowAtomicLock(tx: Record<string, unknown>, owner: string) {
+  const parts = readAtomicBatch(tx);
+  if (!parts || parts.holder !== owner || !atomicSignatureOk(tx)) fail();
+  const fee = tx.Fee == null ? "" : drops(tx.Fee, 200_000n);
+  let last = 0;
+  if (tx.LastLedgerSequence != null) {
+    if (typeof tx.LastLedgerSequence !== "number" || !Number.isInteger(tx.LastLedgerSequence) || tx.LastLedgerSequence < 1 || tx.LastLedgerSequence > 0xffffffff) {
+      fail();
+    }
+    last = tx.LastLedgerSequence;
+  }
+  const locked: Record<string, unknown> = {
+    TransactionType: "Batch",
+    Account: owner,
+    Sequence: parts.holderSequence,
+    Flags: 0x00010000,
+    RawTransactions: tx.RawTransactions,
+    BatchSigners: tx.BatchSigners,
+  };
+  if (fee) locked.Fee = fee;
+  if (last) locked.LastLedgerSequence = last;
+  return locked;
+}
+
+function allowTradeBatch(tx: Record<string, unknown>, owner: string) {
+  if (tx.Flags !== TF_BATCH_ALL) fail();
+  const raw = tx.RawTransactions;
+  if (!Array.isArray(raw) || raw.length < 2 || raw.length > 8) fail();
+  const inners = raw.map(innerBody);
+  const creates = inners.filter((row) => row.TransactionType === "NFTokenCreateOffer");
+  const payments = inners.filter((row) => row.TransactionType === "Payment");
+  const accepts = inners.filter((row) => row.TransactionType === "NFTokenAcceptOffer");
+  if (creates.length + payments.length + accepts.length !== inners.length) fail();
+  const built = payments.length === 1 && creates.length === 0 ? allowTradeAccept(inners, owner) : fail();
+  return {
+    TransactionType: "Batch",
+    Account: owner,
+    Flags: TF_BATCH_ALL,
+    RawTransactions: built.map((row) => ({
+      RawTransaction: {
+        ...row,
+        Account: owner,
+        Flags: (typeof row.Flags === "number" ? row.Flags : 0) | TF_BATCH_INNER,
+        Fee: "0",
+        SigningPubKey: "",
+      },
+    })),
+  };
+}
+
+function innerBody(value: unknown) {
+  if (!value || typeof value !== "object") fail();
+  const raw = (value as { RawTransaction?: unknown }).RawTransaction;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail();
+  const tx = { ...(raw as Record<string, unknown>) };
+  delete tx.Fee;
+  delete tx.SigningPubKey;
+  delete tx.Sequence;
+  delete tx.NetworkID;
+  delete tx.LastLedgerSequence;
+  delete tx.hash;
+  const flags = Number(tx.Flags ?? 0);
+  if ((flags & TF_BATCH_INNER) !== TF_BATCH_INNER) fail();
+  const rest = flags & ~TF_BATCH_INNER;
+  if (rest === 0) delete tx.Flags;
+  else tx.Flags = rest;
+  return tx;
+}
+
+function allowTradeAccept(inners: Record<string, unknown>[], owner: string): Record<string, unknown>[] {
+  let buys = 0;
+  let sells = 0;
+  let pays = 0;
+  const built = inners.map((row) => {
+    if (row.TransactionType === "Payment") {
+      pays += 1;
+      if (account(row.Destination) !== FEE_DEST || String(row.Amount) !== TRADE_FEE_DROPS) fail();
+      if (row.DestinationTag != null || row.Paths != null || row.SendMax != null) fail();
+      return { TransactionType: "Payment", Account: owner, Destination: FEE_DEST, Amount: TRADE_FEE_DROPS };
+    }
+    const accepted = nftAccept(row, owner) as Record<string, unknown>;
+    if (accepted.NFTokenBuyOffer) buys += 1;
+    else sells += 1;
+    return accepted;
+  });
+  const first = built[0];
+  const last = built[built.length - 1];
+  if (pays !== 1 || buys !== 1 || sells < 1 || !first?.NFTokenBuyOffer || last?.TransactionType !== "Payment") fail();
+  return built;
 }

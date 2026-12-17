@@ -1,13 +1,14 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import { useDesk } from "@/lib/desk";
 import { formatXrp, shortAddr } from "@/lib/format";
-import { loadCollection, loadHeld, loadNft, listNftCollections, listNftSwaps, recordNftSwap, collectionCovers, type NftCollection, type NftItem, type NftOffer, type NftSwap } from "@/lib/nfts";
+import { FEE_DEST, TRADE_FEE_DROPS, walletBatch } from "@/lib/fees";
+import { loadCollection, loadHeld, loadHeldArt, loadNft, findCollectionNft, listNftCollections, listNftSwaps, collectionCovers, assertNftTrade, openAtomicTrade, finishAtomicTrade, listAtomicTrades, claimAtomicTrade, confirmAtomicTrade, dropAtomicTrade, type NftCollection, type NftItem, type NftOffer, type NftSwap, type NftTrade } from "@/lib/nfts";
 import { previewPathPrefix } from "@/lib/preview-path-prefix";
-import { submitConnectedList } from "@/lib/wallets";
+import { submitConnected, submitConnectedList } from "@/lib/wallets";
 
 type Tab = "market" | "auction" | "p2p" | "yours";
 const RIPPLE_EPOCH = 946684800;
@@ -36,6 +37,11 @@ export function NftPage() {
   const [rankCap, setRankCap] = useState("");
   const [itemMarker, setItemMarker] = useState("");
   const [held, setHeld] = useState<NftItem[]>([]);
+  const [pieceTab, setPieceTab] = useState<"list" | "find">("list");
+  const [pieceQuery, setPieceQuery] = useState("");
+  const [found, setFound] = useState<NftItem[]>([]);
+  const [finding, setFinding] = useState(false);
+  const [findNote, setFindNote] = useState("");
 
   useEffect(() => {
     if (tab !== "market" || collections.length > 0 || colLoading || colTried) return;
@@ -143,6 +149,10 @@ export function NftPage() {
     if (!opts?.append) {
       setItems([]);
       setItemMarker("");
+      setPieceTab("list");
+      setFound([]);
+      setFindNote("");
+      setPieceQuery("");
     }
     try {
       const res = await loadCollection({
@@ -176,6 +186,32 @@ export function NftPage() {
     event.preventDefault();
     if (!picked) return;
     void openCollection(picked, { price: priceCap, rank: rankCap });
+  }
+
+  async function findPiece(event: FormEvent) {
+    event.preventDefault();
+    if (!picked) return;
+    const query = pieceQuery.trim();
+    if (!query) {
+      setFound([]);
+      setFindNote("Paste a link to the NFT, or its number in this collection.");
+      return;
+    }
+    setFinding(true);
+    setFindNote("");
+    setFound([]);
+    try {
+      const res = await findCollectionNft({
+        data: { issuer: picked.issuer, taxon: String(picked.taxon), slug: picked.slug, biddsId: picked.biddsId, query },
+      });
+      setFound(res.items);
+      setOpen(res.items.length === 1 ? res.items[0]?.id ?? "" : "");
+      if (res.items.length > 1) setFindNote("More than one NFT in this collection uses that number.");
+    } catch (error) {
+      setFindNote(error instanceof Error ? error.message : "Could not find that NFT.");
+    } finally {
+      setFinding(false);
+    }
   }
 
   async function searchCollection(event: FormEvent) {
@@ -214,7 +250,7 @@ export function NftPage() {
       <p className="text-sm font-semibold tracking-tight text-azure">trade without monkey business</p>
       <h1 className="mt-1 text-lg font-semibold tracking-tight">NFTs</h1>
       <p className="mt-1 max-w-xl text-sm text-mist">
-        Collections and images come from xrp.cafe, bidds.com, and nft.firstledger.net. Open one to see each NFT, its image, and its XRP value. From the market you can buy, place an XRP offer, or propose an NFT-for-NFT trade. Every move waits for your wallet.
+        Collections and images come from xrp.cafe, bidds.com, and nft.firstledger.net. Open one to see each NFT, its image, and its XRP price. From the market you can buy that price, make an XRP offer, or trade 1 for 1, 2 for 1, or 1 for 2. Trade lists every NFT in your wallet, with its image, under its collection. A 1 for 2 also lists the holder's NFTs the same way. The 0.2 XRP desk fee is in that same transaction. Both sides move, or the ledger keeps every NFT where it is. Every move waits for your wallet.
       </p>
       <div className="mt-4 flex gap-1 overflow-x-auto">
         {(
@@ -302,39 +338,101 @@ export function NftPage() {
             Floor {picked.floorXrp > 0 ? `${formatXrp(picked.floorXrp)} XRP` : "—"}
             {picked.sources.length ? ` · ${picked.sources.join(" · ")}` : ""}
           </p>
-          <form onSubmit={searchInside} className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
-            <input
-              value={priceCap}
-              onChange={(e) => setPriceCap(e.target.value.replace(/[^0-9.]/g, ""))}
-              placeholder="Max price, XRP"
-              aria-label="Maximum price in XRP"
-              inputMode="decimal"
-              className="h-10 border border-line bg-paper px-3 text-sm outline-none focus:border-azure"
-            />
-            <input
-              value={rankCap}
-              onChange={(e) => setRankCap(e.target.value.replace(/\D/g, ""))}
-              placeholder="Max rarity rank"
-              aria-label="Maximum rarity rank, 1 is rarest"
-              inputMode="numeric"
-              className="h-10 border border-line bg-paper px-3 text-sm outline-none focus:border-azure"
-            />
-            <Button type="submit" disabled={loading}>
-              {loading ? "Searching…" : "Search"}
-            </Button>
-          </form>
-          <p className="mt-1 text-xs text-faint">Leave a box empty to skip it. Rank 1 is the rarest. Open an NFT to buy it, place an XRP offer, or propose a trade.</p>
+          <div className="mt-3 flex gap-1 overflow-x-auto">
+            {(
+              [
+                ["list", "NFTs"],
+                ["find", "Search for NFT"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setPieceTab(id)}
+                className={cn("h-11 shrink-0 border px-3 text-sm font-medium", pieceTab === id ? "border-azure bg-ice text-ink" : "border-line bg-paper text-mist")}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {pieceTab === "list" ? (
+            <>
+              <form onSubmit={searchInside} className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                <input
+                  value={priceCap}
+                  onChange={(e) => setPriceCap(e.target.value.replace(/[^0-9.]/g, ""))}
+                  placeholder="Max price, XRP"
+                  aria-label="Maximum price in XRP"
+                  inputMode="decimal"
+                  className="h-10 border border-line bg-paper px-3 text-sm outline-none focus:border-azure"
+                />
+                <input
+                  value={rankCap}
+                  onChange={(e) => setRankCap(e.target.value.replace(/\D/g, ""))}
+                  placeholder="Max rarity rank"
+                  aria-label="Maximum rarity rank, 1 is rarest"
+                  inputMode="numeric"
+                  className="h-10 border border-line bg-paper px-3 text-sm outline-none focus:border-azure"
+                />
+                <Button type="submit" disabled={loading}>
+                  {loading ? "Searching…" : "Search"}
+                </Button>
+              </form>
+              <p className="mt-1 text-xs text-faint">Leave a box empty to skip it. Rank 1 is the rarest. Open an NFT to buy it, make an offer, or trade NFTs you hold.</p>
+            </>
+          ) : (
+            <>
+              <form onSubmit={(event) => void findPiece(event)} className="mt-2 grid gap-2 sm:grid-cols-[1fr_auto]">
+                <input
+                  value={pieceQuery}
+                  onChange={(e) => setPieceQuery(e.target.value)}
+                  placeholder="Link or NFT number"
+                  aria-label="NFT link or number"
+                  className="h-11 border border-line bg-paper px-3 text-sm outline-none focus:border-azure"
+                />
+                <Button type="submit" disabled={finding}>
+                  {finding ? "Searching…" : "Find NFT"}
+                </Button>
+              </form>
+              <p className="mt-1 text-xs text-faint">Paste a link to the NFT you want, or type its number in {picked.name}.</p>
+            </>
+          )}
         </div>
       ) : null}
 
       {linked && (tab === "p2p" || tab === "yours") ? <SwapInbox account={linked.address} held={held} /> : null}
 
-      {tab === "market" && !picked ? null : loading && items.length === 0 ? (
+      {tab === "market" && picked && pieceTab === "find" ? (
+        finding && found.length === 0 ? (
+          <p className="mt-3 border border-line bg-paper px-4 py-10 text-center text-sm text-mist">Looking through this collection…</p>
+        ) : found.length === 0 ? (
+          <p className="mt-3 border border-line bg-paper px-4 py-10 text-center text-sm text-mist">
+            {findNote || `Paste a link, or the number of the NFT you want in ${picked.name}.`}
+          </p>
+        ) : (
+          <>
+            {findNote ? <p className="mt-3 text-sm text-mist">{findNote}</p> : null}
+            <ul className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {found.map((item) => (
+                <NftCard
+                  key={item.id}
+                  item={item}
+                  tab={tab}
+                  held={held}
+                  collections={collections}
+                  open={found.length === 1 || open === item.id}
+                  onToggle={() => setOpen((cur) => (cur === item.id ? "" : item.id))}
+                />
+              ))}
+            </ul>
+          </>
+        )
+      ) : tab === "market" && !picked ? null : loading && items.length === 0 ? (
         <p className="mt-3 border border-line bg-paper px-4 py-10 text-center text-sm text-mist">Reading the ledger…</p>
       ) : tab === "p2p" ? (
         one ? (
           <ul className="mt-3 grid gap-3 sm:grid-cols-2">
-            <NftCard item={one} tab={tab} held={held} open onToggle={() => undefined} />
+            <NftCard item={one} tab={tab} held={held} collections={collections} open onToggle={() => undefined} />
           </ul>
         ) : (
           <p className="mt-3 border border-line bg-paper px-4 py-10 text-center text-sm text-mist">Paste an NFT ID to offer it to one address, bid that holder, or propose an NFT-for-NFT trade.</p>
@@ -346,11 +444,11 @@ export function NftPage() {
       ) : (
         <ul className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {shown.map((item) => (
-            <NftCard key={item.id} item={item} tab={tab} held={held} open={open === item.id} onToggle={() => setOpen((cur) => (cur === item.id ? "" : item.id))} />
+            <NftCard key={item.id} item={item} tab={tab} held={held} collections={collections} open={open === item.id} onToggle={() => setOpen((cur) => (cur === item.id ? "" : item.id))} />
           ))}
         </ul>
       )}
-      {tab === "market" && picked && itemMarker ? (
+      {tab === "market" && picked && pieceTab === "list" && itemMarker ? (
         <Button className="mt-3" disabled={loading} onClick={() => void openCollection(picked, { marker: itemMarker, append: true })}>
           {loading ? "Loading…" : "More NFTs"}
         </Button>
@@ -469,6 +567,11 @@ function CollectionList({
 const NFT_PICK_KEY = "jungle-nft-open";
 const NFT_PICK_EVENT = "jungle-nft-open";
 
+export function queueNftOpen(row: NftCollection) {
+  sessionStorage.setItem(NFT_PICK_KEY, JSON.stringify(row));
+  window.dispatchEvent(new Event(NFT_PICK_EVENT));
+}
+
 export function NftTrendTape() {
   const [rows, setRows] = useState<NftCollection[]>([]);
   useEffect(() => {
@@ -503,10 +606,7 @@ export function NftTrendTape() {
                 to="/nfts"
                 tabIndex={copy ? -1 : undefined}
                 aria-hidden={copy || undefined}
-                onClick={() => {
-                  sessionStorage.setItem(NFT_PICK_KEY, JSON.stringify(row));
-                  window.dispatchEvent(new Event(NFT_PICK_EVENT));
-                }}
+                onClick={() => queueNftOpen(row)}
                 className="flex shrink-0 items-center gap-1.5 border-r border-line px-2.5 hover:bg-ice"
               >
                 <NftThumb image={row.image} fallback={row.name.slice(0, 2)} />
@@ -535,11 +635,12 @@ function readTrendingPick(): NftCollection | null {
   }
 }
 
-function NftThumb({ image, fallback }: { image: string; fallback: string }) {
+export function NftThumb({ image, fallback, className }: { image: string; fallback: string; className?: string }) {
   const [failed, setFailed] = useState(false);
   const src = artSrc(image);
-  if (!src || failed) return <span className="grid size-5 shrink-0 place-items-center bg-ice text-[8px] font-semibold text-azure">{fallback}</span>;
-  return <img src={src} alt="" className="size-5 shrink-0 object-cover" referrerPolicy="no-referrer" onError={() => setFailed(true)} />;
+  const frame = cn("size-5 shrink-0", className);
+  if (!src || failed) return <span className={cn("grid place-items-center bg-ice text-[8px] font-semibold text-azure", frame)}>{fallback}</span>;
+  return <img src={src} alt="" className={cn("object-cover", frame)} referrerPolicy="no-referrer" onError={() => setFailed(true)} />;
 }
 
 function CoverArt({ image, fallback }: { image: string; fallback: string }) {
@@ -570,21 +671,24 @@ function xrpCompact(n: number) {
   return `${formatXrp(n)} XRP`;
 }
 
-function NftCard({ item, tab, held, open, onToggle }: { item: NftItem; tab: Tab; held: NftItem[]; open: boolean; onToggle: () => void }) {
+function NftCard({ item, tab, held, collections, open, onToggle }: { item: NftItem; tab: Tab; held: NftItem[]; collections: NftCollection[]; open: boolean; onToggle: () => void }) {
+  const marketOpen = open && tab === "market";
   return (
     <li className="border border-line bg-paper">
       <button type="button" onClick={onToggle} className="block w-full text-left">
         <NftArt item={item} />
-        <div className="px-3 py-2">
-          <p className="truncate font-semibold">{item.name || `#${item.serial || "NFT"}`}</p>
-          <p className="mt-0.5 text-2xs text-mist">
-            {item.rarityRank > 0 ? `Rarity rank ${item.rarityRank.toLocaleString("en-US")}` : "Rarity —"}
-            {item.royaltyPct > 0 ? ` · royalty ${item.royaltyPct}%` : ""}
-          </p>
-          <p className="num mt-1 text-sm">{item.valueXrp > 0 ? `${formatXrp(item.valueXrp)} XRP` : item.sell ? `${formatXrp(item.sell.xrp)} XRP` : "No XRP price"}</p>
-        </div>
+        {marketOpen ? null : (
+          <div className="px-3 py-2">
+            <p className="truncate font-semibold">{item.name || `#${item.serial || "NFT"}`}</p>
+            <p className="mt-0.5 text-2xs text-mist">
+              {item.rarityRank > 0 ? `Rarity rank ${item.rarityRank.toLocaleString("en-US")}` : "Rarity —"}
+              {item.royaltyPct > 0 ? ` · royalty ${item.royaltyPct}%` : ""}
+            </p>
+            <p className="num mt-1 text-sm">{item.valueXrp > 0 ? `${formatXrp(item.valueXrp)} XRP` : item.sell ? `${formatXrp(item.sell.xrp)} XRP` : "No XRP price"}</p>
+          </div>
+        )}
       </button>
-      {open ? <NftDesk item={item} tab={tab} held={held} /> : null}
+      {open ? <NftDesk item={item} tab={tab} held={held} collections={collections} /> : null}
     </li>
   );
 }
@@ -602,12 +706,30 @@ function NftArt({ item }: { item: NftItem }) {
   );
 }
 
-function NftDesk({ item, tab, held }: { item: NftItem; tab: Tab; held: NftItem[] }) {
-  const { me, busy, submitTxs } = useNftTx();
+function NftDesk({ item, tab, held, collections }: { item: NftItem; tab: Tab; held: NftItem[]; collections: NftCollection[] }) {
+  const { me, busy, submitTxs, lockTrade } = useNftTx();
+  const setSignIn = useDesk((s) => s.setSignIn);
   const [live, setLive] = useState(item);
   const [price, setPrice] = useState("");
   const [peer, setPeer] = useState("");
   const [hours, setHours] = useState("24");
+  const [offerOpen, setOfferOpen] = useState(false);
+  const [tradeOpen, setTradeOpen] = useState(false);
+  const [walletNfts, setWalletNfts] = useState<NftItem[]>([]);
+  const [walletLabels, setWalletLabels] = useState<Record<string, string>>({});
+  const [theirNfts, setTheirNfts] = useState<NftItem[]>([]);
+  const [theirLabels, setTheirLabels] = useState<Record<string, string>>({});
+  const [wanted, setWanted] = useState<string[]>([]);
+  const [shape, setShape] = useState<"11" | "21" | "12">("11");
+  const [walletLoading, setWalletLoading] = useState(false);
+  const [walletPaging, setWalletPaging] = useState(false);
+  const [theirLoading, setTheirLoading] = useState(false);
+  const [theirPaging, setTheirPaging] = useState(false);
+  const [chosen, setChosen] = useState<string[]>([]);
+  const walletGen = useRef(0);
+  const theirGen = useRef(0);
+  const theirFor = useRef("");
+  const { swaps, reload } = useSwaps(item.id, "");
   const mineNow = me !== "" && me === (live.owner || item.owner);
 
   useEffect(() => {
@@ -631,6 +753,22 @@ function NftDesk({ item, tab, held }: { item: NftItem; tab: Tab; held: NftItem[]
     };
   }, [item]);
 
+  useEffect(() => {
+    if (!tradeOpen || shape !== "12") return;
+    const holder = live.owner;
+    if (!CLASSIC.test(holder) || holder === me) return;
+    if (theirFor.current === holder) return;
+    theirFor.current = holder;
+    const gen = theirGen.current + 1;
+    theirGen.current = gen;
+    setTheirNfts([]);
+    setTheirLabels({});
+    setWanted([]);
+    setTheirLoading(true);
+    setTheirPaging(true);
+    void loadSide(holder, gen, "theirs");
+  }, [tradeOpen, shape, live.owner, me]);
+
   async function send(tx: { TransactionType: string } & Record<string, unknown>, done: string) {
     const hashes = await submitTxs([tx]);
     if (hashes) toast.success(done);
@@ -645,6 +783,10 @@ function NftDesk({ item, tab, held }: { item: NftItem; tab: Tab; held: NftItem[]
   }
 
   function acceptBid(offer: NftOffer) {
+    if (offer.drops === TRADE_FEE_DROPS && offer.destination === me) {
+      toast.error("That is part of a trade. Sign the trade so your NFT and theirs move together, or nothing moves.");
+      return;
+    }
     if (!mineNow) {
       toast.error("Only the holder can accept a bid.");
       return;
@@ -777,38 +919,303 @@ function NftDesk({ item, tab, held }: { item: NftItem; tab: Tab; held: NftItem[]
     );
   }
 
+  function openTrade() {
+    setOfferOpen(false);
+    setTradeOpen((open) => !open);
+    if (!me) {
+      setSignIn(true);
+      return;
+    }
+    if (walletNfts.length || walletLoading) return;
+    const gen = walletGen.current + 1;
+    walletGen.current = gen;
+    setWalletLoading(true);
+    setWalletPaging(true);
+    void loadSide(me, gen, "mine");
+  }
+
+  async function loadSide(account: string, gen: number, side: "mine" | "theirs") {
+    const current = () => (side === "mine" ? walletGen : theirGen).current;
+    const setItems = side === "mine" ? setWalletNfts : setTheirNfts;
+    const setLabels = side === "mine" ? setWalletLabels : setTheirLabels;
+    const setLoading = side === "mine" ? setWalletLoading : setTheirLoading;
+    const setPaging = side === "mine" ? setWalletPaging : setTheirPaging;
+    try {
+      let marker = "";
+      const seen = new Set<string>();
+      for (let page = 0; page < 20; page += 1) {
+        const res = await loadHeld({ data: { account, picker: true, marker } });
+        if (current() !== gen) return;
+        const fresh = res.items.filter((nft) => {
+          if (seen.has(nft.id)) return false;
+          seen.add(nft.id);
+          return true;
+        });
+        if (page === 0) setLoading(false);
+        if (fresh.length) {
+          setItems((cur) => [...cur, ...fresh]);
+          void paintArt(fresh, gen, side);
+        }
+        if (res.labels.length) {
+          setLabels((cur) => {
+            const next = { ...cur };
+            for (const label of res.labels) if (label.name) next[label.key] = label.name;
+            return next;
+          });
+        }
+        marker = res.marker;
+        if (!marker) break;
+      }
+    } catch (error) {
+      if (current() === gen) {
+        if (side === "theirs") theirFor.current = "";
+        toast.error(error instanceof Error ? error.message : "Could not read the NFTs in this wallet.");
+      }
+    } finally {
+      if (current() === gen) {
+        setLoading(false);
+        setPaging(false);
+      }
+    }
+  }
+
+  async function paintArt(nfts: NftItem[], gen: number, side: "mine" | "theirs") {
+    const current = () => (side === "mine" ? walletGen : theirGen).current;
+    const ids = nfts.filter((nft) => !nft.image).map((nft) => nft.id);
+    const byId = new Map(nfts.map((nft) => [nft.id, nft]));
+    const chunks: string[][] = [];
+    for (let i = 0; i < ids.length; i += 24) chunks.push(ids.slice(i, i + 24));
+    let cursor = 0;
+    async function worker() {
+      while (cursor < chunks.length) {
+        const chunk = chunks[cursor];
+        cursor += 1;
+        if (!chunk) return;
+        try {
+          const quick = await loadHeldArt({ data: { ids: chunk, quick: true } });
+          if (current() !== gen) return;
+          applyArt(quick.art, byId, side);
+          const missing = chunk.filter((id) => !quick.art.some((row) => row.id === id && row.image));
+          if (!missing.length) continue;
+          const slow = await loadHeldArt({ data: { ids: missing, quick: false } });
+          if (current() !== gen) return;
+          applyArt(slow.art, byId, side);
+        } catch {
+          /* The tile still shows the serial if the image does not arrive. */
+        }
+      }
+    }
+    await Promise.all([worker(), worker()]);
+  }
+
+  function applyArt(art: { id: string; name: string; image: string; collection: string }[], byId: Map<string, NftItem>, side: "mine" | "theirs") {
+    const setLabels = side === "mine" ? setWalletLabels : setTheirLabels;
+    const setItems = side === "mine" ? setWalletNfts : setTheirNfts;
+    const labels: Record<string, string> = {};
+    for (const row of art) {
+      const nft = byId.get(row.id);
+      if (nft && row.collection && !nft.collectionName) labels[`${nft.issuer}:${nft.taxon}`] = row.collection;
+    }
+    if (Object.keys(labels).length) {
+      setLabels((cur) => {
+        const next = { ...cur };
+        for (const [key, name] of Object.entries(labels)) if (!next[key]) next[key] = name;
+        return next;
+      });
+    }
+    setItems((cur) =>
+      cur.map((nft) => {
+        const row = art.find((item) => item.id === nft.id);
+        if (!row) return nft;
+        return { ...nft, name: row.name || nft.name, image: row.image || nft.image, collectionName: nft.collectionName || row.collection || undefined };
+      }),
+    );
+  }
+
+  async function sendTrade() {
+    const holder = live.owner;
+    if (!CLASSIC.test(holder)) {
+      toast.error("The holder is not on this record yet.");
+      return;
+    }
+    if (holder === me) {
+      toast.error("You already hold this NFT.");
+      return;
+    }
+    const giveNeed = shape === "21" ? 2 : 1;
+    const mine = walletNfts.filter((nft) => chosen.includes(nft.id) && nft.id !== item.id);
+    if (mine.length !== giveNeed) {
+      toast.error(giveNeed === 2 ? "Select 2 NFTs you hold." : "Select 1 NFT you hold.");
+      return;
+    }
+    const wantIds = [item.id];
+    if (shape === "12") {
+      const extra = theirNfts.find((nft) => nft.id === wanted[0] && nft.id !== item.id);
+      if (!extra) {
+        toast.error("Select 1 more NFT this holder owns.");
+        return;
+      }
+      wantIds.push(extra.id);
+    }
+    const ok = await lockTrade(holder, mine.map((nft) => nft.id), wantIds);
+    if (!ok) return;
+    toast.success("Trade is locked. Nothing is on the ledger until they sign. They cannot take your NFTs without sending theirs. 0.2 XRP goes from you to the desk.");
+    setChosen([]);
+    setWanted([]);
+    reload();
+  }
+
   const ownOffers = live.yours.filter((offer) => offer.owner === me);
-  const holdIds = new Set(held.map((row) => row.id));
-  if (mineNow) holdIds.add(item.id);
+  const ask = live.sell && live.sell.xrp > 0 ? live.sell : null;
+  const priceXrp = ask ? ask.xrp : live.valueXrp > 0 ? live.valueXrp : item.valueXrp > 0 ? item.valueXrp : 0;
+  const canBuy = !!ask && ask.owner !== me && (!ask.destination || ask.destination === me);
+  const known = tradeOpen ? walletNfts : walletNfts.length ? walletNfts : held;
+  const groups = collectionGroups(known.filter((nft) => nft.id !== item.id), collections, walletLabels);
+  const theirGroups = collectionGroups(theirNfts.filter((nft) => nft.id !== item.id), collections, theirLabels);
+  const giveCap = shape === "21" ? 2 : 1;
+  const giveNeed = giveCap;
+  const tradeReady = chosen.length === giveNeed && (shape !== "12" || wanted.length === 1);
+  const tradeNote =
+    shape === "21"
+      ? "Select 2 NFTs you hold. You give those 2. They give this 1. 0.2 XRP goes from you to the desk in the same transaction. If any NFT cannot move, nothing moves."
+      : shape === "12"
+        ? "Select 1 NFT you hold, and 1 more this holder owns. You give 1. They give this NFT and that one. 0.2 XRP goes from you to the desk in the same transaction. If any NFT cannot move, nothing moves."
+        : "Select 1 NFT you hold. You give that 1. They give this 1. 0.2 XRP goes from you to the desk in the same transaction. If any NFT cannot move, nothing moves.";
 
   return (
-    <div className="border-t border-line bg-canvas px-3 py-3">
-      <p className="break-all text-2xs text-faint">{item.id}</p>
-      {tab === "market" && live.sell && live.sell.owner !== me ? (
-        <Button className="mt-3 w-full" disabled={busy} onClick={() => buy(live.sell!)}>
-          {busy ? "Waiting for your wallet…" : `Buy for ${formatXrp(live.sell.xrp)} XRP`}
-        </Button>
-      ) : null}
+    <div className={tab === "market" ? "px-3 py-3" : "border-t border-line bg-canvas px-3 py-3"}>
       {tab === "market" ? (
         <>
-          {live.bids.slice(0, 3).map((offer) => (
-            <div key={offer.id} className="mt-2 flex items-center justify-between gap-2 text-sm">
-              <span className="num">
-                Offer {formatXrp(offer.xrp)} XRP
-                <span className="ml-1 text-2xs text-faint">{shortAddr(offer.owner)}</span>
-              </span>
-              {mineNow ? (
-                <button type="button" className="text-xs font-semibold text-azure" onClick={() => acceptBid(offer)}>
-                  Accept
-                </button>
-              ) : null}
-            </div>
-          ))}
-          <Amount value={price} onChange={setPrice} label={mineNow ? "Sell price, XRP" : "Your offer, XRP"} />
-          <Button className="mt-3 w-full" disabled={busy} onClick={marketOffer}>
-            {busy ? "Waiting for your wallet…" : mineNow ? "Sign sell offer" : "Sign offer"}
+          <p className="num text-sm font-semibold">{priceXrp > 0 ? `${formatXrp(priceXrp)} XRP` : "No XRP price"}</p>
+          <Button
+            className="mt-2 w-full"
+            disabled={busy}
+            onClick={() => {
+              if (!canBuy || !ask) {
+                toast.error(ask?.destination ? "That listing is locked to another wallet." : "This NFT is not listed for an XRP buy.");
+                return;
+              }
+              buy(ask);
+            }}
+          >
+            {busy ? "Waiting for your wallet…" : "Buy"}
           </Button>
-          <SwapForm item={live} held={held} mine={mineNow} locked />
+          <Button
+            className="mt-2 w-full"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              setTradeOpen(false);
+              setOfferOpen((open) => !open);
+            }}
+          >
+            Offer
+          </Button>
+          {offerOpen ? (
+            <>
+              <Amount value={price} onChange={setPrice} label="Your offer, XRP" />
+              <Button className="mt-2 w-full" disabled={busy} onClick={marketOffer}>
+                {busy ? "Waiting for your wallet…" : "Sign offer"}
+              </Button>
+              {live.bids.slice(0, 3).map((offer) => (
+                <div key={offer.id} className="mt-2 flex items-center justify-between gap-2 text-sm">
+                  <span className="num">
+                    {formatXrp(offer.xrp)} XRP
+                    <span className="ml-1 text-2xs text-faint">{shortAddr(offer.owner)}</span>
+                  </span>
+                  {mineNow && !(offer.drops === TRADE_FEE_DROPS && offer.destination === me) ? (
+                    <button type="button" className="text-xs font-semibold text-azure" onClick={() => acceptBid(offer)}>
+                      Accept
+                    </button>
+                  ) : null}
+                </div>
+              ))}
+            </>
+          ) : null}
+          <Button className="mt-2 w-full" variant="outline" disabled={busy} onClick={openTrade}>
+            Trade
+          </Button>
+          {tradeOpen ? (
+            <div className="mt-2">
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    ["11", "1 for 1"],
+                    ["21", "2 for 1"],
+                    ["12", "1 for 2"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setShape(id);
+                      setChosen((cur) => (id === "21" ? cur.slice(0, 2) : cur.slice(0, 1)));
+                      if (id !== "12") setWanted([]);
+                    }}
+                    className={cn("h-9 text-xs font-semibold", shape === id ? "bg-azure text-ink" : "bg-ice text-mist")}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-2 text-xs text-mist">Nothing is listed. You sign one lock in Xaman. When they sign that same transaction, every NFT switches hands. {tradeNote}</p>
+              <p className="mt-3 text-xs font-semibold">NFTs you hold</p>
+              {walletLoading && !groups.length ? <p className="mt-2 text-xs text-faint">Reading your NFTs…</p> : null}
+              {!walletLoading && !groups.length ? <p className="mt-2 text-xs text-faint">This wallet has no other NFTs to offer.</p> : null}
+              {groups.some((group) => group.source === "xrpl") ? (
+                <p className="mt-2 text-2xs text-faint">
+                  Some collection names are from{" "}
+                  <a className="underline" href="https://xrpl.to" target="_blank" rel="noreferrer">
+                    xrpl.to
+                  </a>
+                  .
+                </p>
+              ) : null}
+              <PickGroups
+                groups={groups}
+                picked={chosen}
+                onPick={(id) =>
+                  setChosen((cur) => {
+                    if (cur.includes(id)) return cur.filter((row) => row !== id);
+                    if (cur.length >= giveCap) {
+                      toast.error(giveCap === 2 ? "A 2 for 1 trade offers 2 NFTs." : "This trade offers 1 NFT.");
+                      return cur;
+                    }
+                    return [...cur, id];
+                  })
+                }
+              />
+              {walletPaging && groups.length ? <p className="mt-2 text-xs text-faint">Loading the rest of this wallet…</p> : null}
+              {shape === "12" ? (
+                <>
+                  <p className="mt-3 text-xs font-semibold">One more NFT they hold</p>
+                  {theirLoading && !theirGroups.length ? <p className="mt-2 text-xs text-faint">Reading their NFTs…</p> : null}
+                  {!theirLoading && !theirGroups.length ? <p className="mt-2 text-xs text-faint">This holder has no other NFTs.</p> : null}
+                  <PickGroups
+                    groups={theirGroups}
+                    picked={wanted}
+                    onPick={(id) =>
+                      setWanted((cur) => {
+                        if (cur.includes(id)) return cur.filter((row) => row !== id);
+                        if (cur.length >= 1) {
+                          toast.error("A 1 for 2 trade asks for this NFT and one more.");
+                          return cur;
+                        }
+                        return [...cur, id];
+                      })
+                    }
+                  />
+                  {theirPaging && theirGroups.length ? <p className="mt-2 text-xs text-faint">Loading the rest of their wallet…</p> : null}
+                </>
+              ) : null}
+              <Button className="mt-3 w-full" disabled={busy || !tradeReady} onClick={() => void sendTrade()}>
+                {busy ? "Waiting for your wallet…" : shape === "21" ? "Trade 2 for 1" : shape === "12" ? "Trade 1 for 2" : "Trade 1 for 1"}
+              </Button>
+            </div>
+          ) : null}
+          <SwapList swaps={swaps} holdIds={new Set(known.map((nft) => nft.id))} known={known} onChanged={reload} />
+          <AtomicList nftId={item.id} account={me} known={known} holdIds={new Set(known.map((nft) => nft.id).concat(mineNow ? [item.id] : []))} />
         </>
       ) : null}
       {tab === "auction" ? (
@@ -820,7 +1227,7 @@ function NftDesk({ item, tab, held }: { item: NftItem; tab: Tab; held: NftItem[]
                 {formatXrp(offer.xrp)} XRP
                 <span className="ml-1 text-2xs text-faint">{shortAddr(offer.owner)}</span>
               </span>
-              {mineNow ? (
+              {mineNow && !(offer.drops === TRADE_FEE_DROPS && offer.destination === me) ? (
                 <button type="button" className="text-xs font-semibold text-azure" onClick={() => acceptBid(offer)}>
                   Accept
                 </button>
@@ -866,9 +1273,11 @@ function NftDesk({ item, tab, held }: { item: NftItem; tab: Tab; held: NftItem[]
           {live.bids.slice(0, 3).map((offer) => (
             <div key={offer.id} className="mt-2 flex items-center justify-between text-sm">
               <span className="num">Bid {formatXrp(offer.xrp)} XRP</span>
+              {offer.drops === TRADE_FEE_DROPS && offer.destination === me ? null : (
               <button type="button" className="text-xs font-semibold text-azure" onClick={() => acceptBid(offer)}>
                 Accept
               </button>
+              )}
             </div>
           ))}
         </>
@@ -894,6 +1303,14 @@ function NftDesk({ item, tab, held }: { item: NftItem; tab: Tab; held: NftItem[]
 const NFT_HEX = /^[A-F0-9]{64}$/;
 const CLASSIC = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 
+function tradeAcceptTxs(me: string, buyOfferId: string, sellOfferIds: string[]) {
+  return [
+    { TransactionType: "NFTokenAcceptOffer", Account: me, NFTokenBuyOffer: buyOfferId },
+    ...sellOfferIds.map((id) => ({ TransactionType: "NFTokenAcceptOffer", Account: me, NFTokenSellOffer: id })),
+    { TransactionType: "Payment", Account: me, Destination: FEE_DEST, Amount: TRADE_FEE_DROPS },
+  ];
+}
+
 function useNftTx() {
   const linked = useDesk((s) => s.linked);
   const setSignIn = useDesk((s) => s.setSignIn);
@@ -914,16 +1331,159 @@ function useNftTx() {
       setBusy(false);
     }
   }
-  return { me: linked?.address ?? "", busy, submitTxs };
+  async function submitBatch(txs: Array<{ TransactionType: string } & Record<string, unknown>>, note: string) {
+    if (!linked) {
+      setSignIn(true);
+      return null;
+    }
+    if (txs.length < 2 || txs.length > 8) {
+      toast.error("This trade cannot fit in one transaction.");
+      return null;
+    }
+    setBusy(true);
+    try {
+      toast(note);
+      return await submitConnected(linked.provider, linked.address, walletBatch(linked.address, txs), {
+        userToken: linked.userToken,
+        appId: linked.appId,
+        topic: linked.topic,
+      });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The trade was not submitted.");
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function lockTrade(holder: string, giveIds: string[], wantIds: string[]) {
+    if (!linked) {
+      setSignIn(true);
+      return false;
+    }
+    if (linked.provider !== "xaman") {
+      toast.error("Start this trade in Xaman. Nothing was submitted, so the other wallet cannot take an NFT on its own.");
+      return false;
+    }
+    setBusy(true);
+    try {
+      const opened = await openAtomicTrade({ data: { holder, wantIds, giveIds } });
+      const steps = opened.steps.length ? opened.steps : [{ uuid: opened.uuid, url: opened.url }];
+      const uuids = steps.map((step) => step.uuid);
+      for (let signed = 0; signed < steps.length; signed += 1) {
+        const step = steps[signed];
+        if (!step) break;
+        const url = step.url || `https://xumm.app/sign/${step.uuid}`;
+        const note = steps.length > 1 ? `Signature ${signed + 1} of ${steps.length}. Nothing is posted until every signature is done.` : "";
+        window.dispatchEvent(new CustomEvent("jungle-wallet", { detail: { name: "Xaman", url, note } }));
+        toast(
+          steps.length === 1
+            ? "Open Xaman and approve the lock. Nothing is posted, and nothing moves until they sign the same transaction."
+            : `Open Xaman and approve signature ${signed + 1} of ${steps.length}. Nothing is posted until every signature is done.`,
+        );
+        let advanced = false;
+        for (let i = 0; i < 90; i += 1) {
+          const done = await finishAtomicTrade({ data: { uuids } });
+          if (done.rejected) throw new Error("Xaman declined the lock. Nothing was posted.");
+          if (done.ready) return true;
+          if (done.signed > signed) {
+            advanced = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+        if (!advanced) throw new Error("Open Xaman and approve the lock, then try again. Nothing was posted.");
+      }
+      return true;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The trade was not locked. Nothing was posted.");
+      return false;
+    } finally {
+      window.dispatchEvent(new CustomEvent("jungle-wallet-done"));
+      setBusy(false);
+    }
+  }
+  async function takeLocked(id: string) {
+    if (!linked) {
+      setSignIn(true);
+      return false;
+    }
+    setBusy(true);
+    try {
+      let lastSeq: number | null = null;
+      for (let round = 0; round < 4; round += 1) {
+        for (let wait = 0; wait < (lastSeq == null ? 1 : 8); wait += 1) {
+          const confirmed = await confirmAtomicTrade({ data: { id } });
+          if (confirmed.settled) return true;
+          let claimed: { txJson: string; done: boolean };
+          try {
+            claimed = await claimAtomicTrade({ data: { id, holder: linked.address } });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "";
+            const lag =
+              message.includes("no longer matches") || message.includes("was cancelled") || message.includes("Could not read a wallet sequence");
+            if (lastSeq != null && lag && wait < 7) {
+              await new Promise((resolve) => setTimeout(resolve, 1500));
+              continue;
+            }
+            throw error;
+          }
+          if (claimed.done || !claimed.txJson) {
+            if (lastSeq != null && wait < 7) {
+              await new Promise((resolve) => setTimeout(resolve, 1500));
+              continue;
+            }
+            throw new Error("The wallet finished, but the NFTs did not all move. Check both wallets before trying again.");
+          }
+          const parsed: unknown = JSON.parse(claimed.txJson);
+          if (!parsed || typeof parsed !== "object" || (parsed as { TransactionType?: unknown }).TransactionType !== "Batch") {
+            throw new Error("This lock can no longer be read. Nothing was submitted.");
+          }
+          const seq = Number((parsed as { Sequence?: unknown }).Sequence);
+          if (lastSeq != null && seq === lastSeq) {
+            if (wait < 7) {
+              await new Promise((resolve) => setTimeout(resolve, 1500));
+              continue;
+            }
+            throw new Error("The wallet finished, but the next signature is not ready yet. Check both wallets before trying again.");
+          }
+          toast("Open your wallet and approve this trade. Every NFT switches hands and 0.2 XRP goes to the desk, or nothing moves.");
+          await submitConnected(
+            linked.provider,
+            linked.address,
+            parsed as { TransactionType: string } & Record<string, unknown>,
+            { userToken: linked.userToken, appId: linked.appId, topic: linked.topic },
+            { autofill: false },
+          );
+          lastSeq = seq;
+          break;
+        }
+      }
+      const confirmed = await confirmAtomicTrade({ data: { id } });
+      if (confirmed.settled) return true;
+      throw new Error("The wallet finished, but the NFTs did not all move. Check both wallets before trying again.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The trade was not submitted.");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function endLock(id: string) {
+    const hashes = await submitTxs([{ TransactionType: "AccountSet", Account: linked?.address ?? "" }]);
+    if (!hashes) return false;
+    try {
+      await dropAtomicTrade({ data: { id } });
+    } catch {
+      /* The sequence bump is what stops the lock. Hiding the row can fail and the lock still dies. */
+    }
+    return true;
+  }
+  return { me: linked?.address ?? "", busy, submitTxs, submitBatch, lockTrade, takeLocked, endLock };
 }
 
 function txHash(hashes: string[] | null, index: number) {
   const hash = String(hashes?.[index] ?? "").trim().toUpperCase().replace(/^0X/, "");
   return NFT_HEX.test(hash) ? hash : "";
-}
-
-function memoHex(text: string) {
-  return Array.from(text).map((ch) => ch.charCodeAt(0).toString(16).padStart(2, "0")).join("").toUpperCase();
 }
 
 function useSwaps(nftId: string, account: string) {
@@ -947,7 +1507,7 @@ function useSwaps(nftId: string, account: string) {
 }
 
 function SwapForm({ item, held, mine, locked }: { item: NftItem; held: NftItem[]; mine: boolean; locked: boolean }) {
-  const { me, busy, submitTxs } = useNftTx();
+  const { me, busy, lockTrade } = useNftTx();
   const [give, setGive] = useState("");
   const [want, setWant] = useState("");
   const { swaps, reload } = useSwaps(item.id, "");
@@ -996,37 +1556,16 @@ function SwapForm({ item, held, mine, locked }: { item: NftItem; held: NftItem[]
       toast.error("You already hold the NFT you asked for.");
       return;
     }
-    const hashes = await submitTxs([
-      {
-        TransactionType: "NFTokenCreateOffer",
-        Account: me,
-        NFTokenID: giveId,
-        Amount: "0",
-        Flags: TF_SELL,
-        Destination: dest,
-        Expiration: rippleHours("168"),
-        Memos: [{ Memo: { MemoType: memoHex("nft-swap"), MemoData: memoHex(wantId) } }],
-      },
-    ]);
-    if (!hashes) return;
-    const hash = txHash(hashes, 0);
-    if (!hash) {
-      toast.error("The wallet submitted the offer, but it was not filed. Cancel the 0 XRP offer if you do not want it up.");
-      return;
-    }
-    try {
-      await recordNftSwap({ data: { hash } });
-      toast.success("Trade offer is on the ledger. They have to offer their NFT back.");
-      reload();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "The offer was submitted, but the trade was not filed. Cancel the 0 XRP offer if you do not want it up.");
-    }
+    const hash = await lockTrade(dest, [giveId], [wantId]);
+    if (!hash) return;
+    toast.success("Trade is locked. Nothing is on the ledger until they sign. They cannot take your NFT without sending theirs.");
+    reload();
   }
 
   return (
     <div className="mt-3 border-t border-line pt-3">
       <p className="text-xs font-semibold">NFT for NFT</p>
-      <p className="mt-1 text-xs text-mist">Your NFT is offered only to their address, for 0 XRP, for 7 days. They offer theirs only to you. Both wallets approve. This is not one atomic swap.</p>
+      <p className="mt-1 text-xs text-mist">Nothing is listed. You sign a lock in Xaman. When they sign that same transaction, both NFTs move and 0.2 XRP goes from you to the desk. If either NFT cannot move, nothing moves.</p>
       {locked && mine ? (
         <p className="mt-2 text-xs text-mist">You give this NFT.</p>
       ) : (
@@ -1076,81 +1615,268 @@ function SwapForm({ item, held, mine, locked }: { item: NftItem; held: NftItem[]
         {busy ? "Waiting for your wallet…" : "Propose trade"}
       </Button>
       <SwapList swaps={swaps} holdIds={holdIds} onChanged={reload} />
+      <AtomicList nftId={item.id} account={me} known={held} holdIds={holdIds} />
     </div>
   );
 }
 
-function SwapList({ swaps, holdIds, onChanged }: { swaps: NftSwap[]; holdIds: Set<string>; onChanged: () => void }) {
-  const { me, busy, submitTxs } = useNftTx();
-  if (!swaps.length) return null;
+function PickGroups({
+  groups,
+  picked,
+  onPick,
+}: {
+  groups: { key: string; name: string; image: string; items: NftItem[] }[];
+  picked: string[];
+  onPick: (id: string) => void;
+}) {
+  return (
+    <>
+      {groups.map((group) => (
+        <div key={group.key} className="mt-3">
+          <p className="flex items-center gap-2 text-xs font-semibold">
+            {group.image ? <img src={artSrc(group.image)} alt="" className="size-6 shrink-0 object-cover" referrerPolicy="no-referrer" /> : null}
+            <span className="truncate">
+              {group.name}
+              <span className="ml-1 font-normal text-faint">{group.items.length}</span>
+            </span>
+          </p>
+          <div className="mt-1 grid grid-cols-3 gap-1">
+            {group.items.map((nft) => {
+              const on = picked.includes(nft.id);
+              return (
+                <button
+                  key={nft.id}
+                  type="button"
+                  onClick={() => onPick(nft.id)}
+                  className={cn("border p-1 text-left", on ? "border-azure bg-ice" : "border-line bg-paper")}
+                >
+                  <PickFace nft={nft} />
+                  <span className="mt-1 block truncate text-2xs">{nft.name || `#${nft.serial || "NFT"}`}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
 
-  async function cancel(swap: NftSwap) {
-    const hashes = await submitTxs([{ TransactionType: "NFTokenCancelOffer", Account: me, NFTokenOffers: [swap.offerId] }]);
+function PickFace({ nft }: { nft: NftItem }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [nft.image]);
+  const src = nft.image && !failed ? artSrc(nft.image) : "";
+  return (
+    <span className="grid aspect-square place-items-center overflow-hidden bg-ice text-2xs font-semibold text-azure">
+      {src ? (
+        <img src={src} alt="" className="size-full object-cover" loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
+      ) : (
+        `#${nft.serial || nft.id.slice(0, 4)}`
+      )}
+    </span>
+  );
+}
+
+function collectionGroups(items: NftItem[], collections: NftCollection[], labels: Record<string, string> = {}) {
+  const map = new Map<string, { key: string; name: string; image: string; source: string; items: NftItem[] }>();
+  for (const nft of items) {
+    const key = `${nft.issuer}:${nft.taxon}`;
+    const known = collections.find((row) => row.issuer === nft.issuer && row.taxon === nft.taxon);
+    const named = nft.collectionName || labels[key] || known?.name || "";
+    const fallback = nft.taxon ? `Taxon ${nft.taxon}` : "Other NFTs";
+    const group = map.get(key) ?? {
+      key,
+      name: named || fallback,
+      image: nft.collectionImage || known?.image || "",
+      source: nft.collectionSource || "",
+      items: [],
+    };
+    if (named && (group.name.startsWith("Taxon ") || group.name === "Other NFTs")) group.name = named;
+    if (!group.image && (nft.collectionImage || known?.image)) group.image = nft.collectionImage || known?.image || "";
+    if (!group.source && nft.collectionSource) group.source = nft.collectionSource;
+    group.items.push(nft);
+    map.set(key, group);
+  }
+  for (const group of map.values()) group.items.sort((a, b) => a.serial - b.serial || a.name.localeCompare(b.name));
+  return [...map.values()].sort(
+    (a, b) => Number(a.name.startsWith("Taxon ") || a.name === "Other NFTs") - Number(b.name.startsWith("Taxon ") || b.name === "Other NFTs") || a.name.localeCompare(b.name),
+  );
+}
+
+function groupTrades(swaps: NftSwap[]) {
+  const map = new Map<string, NftSwap[]>();
+  for (const swap of swaps) {
+    const key = `${swap.fromAddress}:${swap.toAddress}:${swap.toNft}`;
+    const group = map.get(key) ?? [];
+    group.push(swap);
+    map.set(key, group);
+  }
+  return [...map.values()];
+}
+
+function nftFace(id: string, known: NftItem[]) {
+  return known.find((nft) => nft.id === id) ?? null;
+}
+
+function SwapList({ swaps, holdIds, known = [], onChanged }: { swaps: NftSwap[]; holdIds: Set<string>; known?: NftItem[]; onChanged: () => void }) {
+  const { me, busy, submitTxs, submitBatch } = useNftTx();
+  const groups = groupTrades(swaps);
+  if (!groups.length) return null;
+
+  async function cancel(group: NftSwap[]) {
+    const first = group[0];
+    const ids = group.map((swap) => swap.offerId);
+    if (first) {
+      try {
+        const res = await loadNft({ data: { nftId: first.toNft } });
+        const fee = res.item?.bids.find((bid) => bid.owner === first.fromAddress && bid.destination === first.toAddress && bid.drops === TRADE_FEE_DROPS);
+        if (fee) ids.push(fee.id);
+      } catch {
+        /* Cancel the NFT offers even if the 0.2 XRP offer cannot be read. */
+      }
+    }
+    const hashes = await submitTxs([{ TransactionType: "NFTokenCancelOffer", Account: me, NFTokenOffers: ids.slice(0, 8) }]);
     if (!hashes) return;
     toast.success("Cancel is in your wallet.");
     onChanged();
   }
 
-  async function take(swap: NftSwap) {
-    if (me !== swap.toAddress) {
+  async function take(group: NftSwap[]) {
+    const swap = group[0];
+    if (!swap || me !== swap.toAddress) {
       toast.error("Only the wallet they named can take this trade.");
       return;
     }
-    const giveBack = holdIds.has(swap.toNft);
-    const txs: Array<{ TransactionType: string } & Record<string, unknown>> = [
-      { TransactionType: "NFTokenAcceptOffer", Account: me, NFTokenSellOffer: swap.offerId },
-    ];
-    if (giveBack) {
-      txs.push({
-        TransactionType: "NFTokenCreateOffer",
-        Account: me,
-        NFTokenID: swap.toNft,
-        Amount: "0",
-        Flags: TF_SELL,
-        Destination: swap.fromAddress,
-        Expiration: rippleHours("168"),
-        Memos: [{ Memo: { MemoType: memoHex("nft-swap"), MemoData: memoHex(swap.fromNft) } }],
+    if (!holdIds.has(swap.toNft)) {
+      toast.error("You no longer hold the NFT they asked for. Nothing was submitted.");
+      return;
+    }
+    let feeId = "";
+    try {
+      const checked = await assertNftTrade({
+        data: {
+          holder: me,
+          from: swap.fromAddress,
+          wantId: swap.toNft,
+          legs: group.map((row) => ({ nftId: row.fromNft, offerId: row.offerId })),
+        },
       });
+      feeId = checked.feeId;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "This trade would not move every NFT, so nothing was submitted.");
+      return;
     }
-    const hashes = await submitTxs(txs);
-    if (!hashes) return;
-    if (giveBack) {
-      const hash = txHash(hashes, 1) || txHash(hashes, 0);
-      if (!hash) {
-        toast.error("Their NFT was accepted. The return offer was not filed.");
-        onChanged();
-        return;
-      }
-      try {
-        await recordNftSwap({ data: { hash } });
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Their NFT was accepted. The return offer was not filed.");
-        onChanged();
-        return;
-      }
-    }
-    toast.success(giveBack ? "Trade is in your wallet. They still have to take your NFT." : "Taking their NFT is in your wallet.");
+    const hash = await submitBatch(
+      tradeAcceptTxs(me, feeId, group.map((row) => row.offerId)),
+      "Open your wallet and approve this trade. Your NFT goes to them and their NFTs come to you, or nothing moves. 0.2 XRP goes to the desk wallet.",
+    );
+    if (!hash) return;
+    toast.success("The NFTs moved in one transaction. 0.2 XRP went to the desk wallet.");
     onChanged();
   }
 
   return (
     <div className="mt-3">
-      {swaps.map((swap) => (
-        <div key={swap.offerId} className="mt-2 border border-line bg-paper p-2">
-          <p className="text-xs text-mist">
-            {swap.fromAddress === me
-              ? `You offered ${shortAddr(swap.fromNft)} for ${shortAddr(swap.toNft)}.`
-              : `${shortAddr(swap.fromAddress)} offered ${shortAddr(swap.fromNft)} for ${shortAddr(swap.toNft)}.`}
+      {groups.map((group) => {
+        const swap = group[0];
+        if (!swap) return null;
+        return (
+          <div key={group.map((row) => row.offerId).join("-")} className="mt-2 border border-line bg-paper p-2">
+            <p className="text-xs font-semibold">Trade</p>
+            <p className="mt-1 text-xs text-mist">{swap.fromAddress === me ? "You offered" : `${shortAddr(swap.fromAddress)} offered`}</p>
+            <ul className="mt-2 grid grid-cols-3 gap-1">
+              {group.map((row) => {
+                const face = nftFace(row.fromNft, known);
+                return (
+                  <li key={row.offerId} className="border border-line bg-canvas p-1">
+                    <span className="grid aspect-square place-items-center overflow-hidden bg-ice text-2xs font-semibold text-azure">
+                      {face?.image ? <img src={artSrc(face.image)} alt="" className="size-full object-cover" referrerPolicy="no-referrer" /> : shortAddr(row.fromNft)}
+                    </span>
+                    <span className="mt-1 block truncate text-2xs">{face?.name || shortAddr(row.fromNft)}</span>
+                  </li>
+                );
+              })}
+            </ul>
+            <p className="mt-2 break-all text-xs text-mist">To {swap.toAddress}</p>
+            <p className="mt-1 text-2xs text-faint">This older offer is already on the ledger. Cancel it if you do not want it up. Signing here still sends your NFT only together with theirs, but a wallet outside this desk could take the listed NFT alone.</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {swap.fromAddress === me ? (
+                <Button disabled={busy} onClick={() => void cancel(group)}>
+                  Cancel trade
+                </Button>
+              ) : null}
+              {swap.toAddress === me ? (
+                <Button disabled={busy} onClick={() => void take(group)}>
+                  {busy ? "Waiting for your wallet…" : "Sign the trade"}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function AtomicList({ nftId, account, known, holdIds }: { nftId: string; account: string; known: NftItem[]; holdIds: Set<string> }) {
+  const { trades, reload } = useAtomic(nftId, account);
+  const { me, busy, takeLocked, endLock } = useNftTx();
+  if (!trades.length) return null;
+  return (
+    <div className="mt-3">
+      {trades.map((trade) => (
+        <div key={trade.id} className="mt-2 border border-line bg-paper p-2">
+          <p className="text-xs font-semibold">Trade</p>
+          <p className="mt-1 text-xs text-mist">{trade.fromAddress === me ? "You locked" : `${shortAddr(trade.fromAddress)} locked`}</p>
+          <ul className="mt-2 grid grid-cols-3 gap-1">
+            {trade.giveIds.map((id) => {
+              const face = nftFace(id, known);
+              return (
+                <li key={id} className="border border-line bg-canvas p-1">
+                  <span className="grid aspect-square place-items-center overflow-hidden bg-ice text-2xs font-semibold text-azure">
+                    {face?.image ? <img src={artSrc(face.image)} alt="" className="size-full object-cover" referrerPolicy="no-referrer" /> : shortAddr(id)}
+                  </span>
+                  <span className="mt-1 block truncate text-2xs">{face?.name || shortAddr(id)}</span>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="mt-2 break-all text-xs text-mist">To {trade.toAddress}</p>
+          <p className="mt-1 text-2xs text-faint">
+            Nothing is listed. Signing moves every NFT on both sides, and 0.2 XRP from the locker to the desk, or the ledger keeps every NFT where it is.
           </p>
           <div className="mt-2 flex flex-wrap gap-2">
-            {swap.fromAddress === me ? (
-              <Button disabled={busy} onClick={() => void cancel(swap)}>
-                Cancel trade
+            {trade.fromAddress === me ? (
+              <Button
+                disabled={busy}
+                onClick={() =>
+                  void endLock(trade.id).then((ok) => {
+                    if (!ok) return;
+                    toast.success("Approve that update. Once it is on the ledger, this lock cannot be submitted.");
+                    reload();
+                  })
+                }
+              >
+                End lock
               </Button>
             ) : null}
-            {swap.toAddress === me ? (
-              <Button disabled={busy} onClick={() => void take(swap)}>
-                {busy ? "Waiting for your wallet…" : holdIds.has(swap.toNft) ? "Sign the trade" : "Take their NFT"}
+            {trade.toAddress === me ? (
+              <Button
+                disabled={busy || (holdIds.size > 0 && (trade.wantIds.length ? trade.wantIds : [trade.toNft]).every((id) => !holdIds.has(id)))}
+                onClick={() => {
+                  const wants = trade.wantIds.length ? trade.wantIds : [trade.toNft];
+                  if (holdIds.size > 0 && wants.every((id) => !holdIds.has(id))) {
+                    toast.error("You no longer hold an NFT they asked for. Nothing was submitted.");
+                    return;
+                  }
+                  void takeLocked(trade.id).then((ok) => {
+                    if (!ok) return;
+                    toast.success("The NFTs moved in one transaction. 0.2 XRP went to the desk wallet.");
+                    reload();
+                  });
+                }}
+              >
+                {busy ? "Waiting for your wallet…" : "Sign the trade"}
               </Button>
             ) : null}
           </div>
@@ -1160,14 +1886,36 @@ function SwapList({ swaps, holdIds, onChanged }: { swaps: NftSwap[]; holdIds: Se
   );
 }
 
+function useAtomic(nftId: string, account: string) {
+  const [trades, setTrades] = useState<NftTrade[]>([]);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!nftId && !account) return;
+    let on = true;
+    void listAtomicTrades({ data: { nftId, account } })
+      .then((res) => {
+        if (on) setTrades(res.trades);
+      })
+      .catch((error) => {
+        if (on) toast.error(error instanceof Error ? error.message : "Could not read NFT trades.");
+      });
+    return () => {
+      on = false;
+    };
+  }, [nftId, account, tick]);
+  return { trades, reload: () => setTick((n) => n + 1) };
+}
+
 function SwapInbox({ account, held }: { account: string; held: NftItem[] }) {
   const { swaps, reload } = useSwaps("", account);
-  if (!swaps.length) return null;
+  const atomic = useAtomic("", account);
+  if (!swaps.length && !atomic.trades.length) return null;
   return (
     <div className="mt-4 border border-line bg-canvas p-3">
       <p className="text-sm font-semibold">NFT trades</p>
-      <p className="mt-1 text-xs text-mist">A trade offers one NFT only to the other address. Taking it also offers yours back when this wallet still holds it.</p>
-      <SwapList swaps={swaps} holdIds={new Set(held.map((row) => row.id))} onChanged={reload} />
+      <p className="mt-1 text-xs text-mist">A locked trade is not listed. It is 1 for 1, 2 for 1, or 1 for 2. Signing it moves both sides and the 0.2 XRP desk fee, or nothing. Older offers already on the ledger can still be cancelled here.</p>
+      <AtomicList nftId="" account={account} known={held} holdIds={new Set(held.map((row) => row.id))} />
+      <SwapList swaps={swaps} holdIds={new Set(held.map((row) => row.id))} known={held} onChanged={reload} />
     </div>
   );
 }
