@@ -1,7 +1,7 @@
 import type UniversalProvider from "@walletconnect/universal-provider";
 
-/** Same XRPL namespace XMagnetic requests. One method, mainnet only. No submit or autofill flags. */
-const METHODS = ["xrpl_signTransaction"];
+/** XRPL methods Joey signs. `xrpl_signTransactionFor` is the co-signature a swap needs before anything is submitted. */
+const METHODS = ["xrpl_signTransaction", "xrpl_signTransactionFor"];
 const EVENTS = ["accountsChanged", "chainChanged"];
 
 /** Public project id shipped in Joey's own WalletConnect toolkit. Override with VITE_REOWN_PROJECT_ID. */
@@ -218,9 +218,16 @@ export async function signJoeyQr(
   tx: { TransactionType: string } & Record<string, unknown>,
   topic?: string,
   kind?: WcKind,
+  opts?: { autofill?: boolean },
 ) {
-  const hashes = await signJoeyQrList(from, [tx], topic, kind);
-  return hashes[0] ?? "";
+  if (kind) activeKind = kind;
+  try {
+    if (opts?.autofill === false) return await signExact(from, tx, topic);
+    const hashes = await signList(from, [tx], topic);
+    return hashes[0] ?? "";
+  } finally {
+    window.dispatchEvent(new CustomEvent("jungle-wallet-done"));
+  }
 }
 
 export async function signJoeyQrList(
@@ -282,6 +289,155 @@ async function signOne(provider: UniversalProvider, from: string, tx: { Transact
     await new Promise((resolve) => window.setTimeout(resolve, 1500));
   }
   throw new Error(`Open ${name} and approve the request.`);
+}
+
+/** Submit a batch exactly as built. Autofill would break the other wallet's signature. */
+async function signExact(from: string, tx: { TransactionType: string } & Record<string, unknown>, topic?: string) {
+  const provider = await loadProvider();
+  const session = adopt(provider, topic);
+  const name = label();
+  if (!session) throw new Error(`Reconnect ${name} from the connect dialog, then try again.`);
+  if (approvedAccount(session, activeKind) !== from) throw new Error(`Reconnect ${name} from the connect dialog, then try again.`);
+  const exact = cleanTx({ ...tx, Account: from });
+  const pendingRequest = provider.request<{ tx_blob?: string; hash?: string; tx_json?: Record<string, unknown> } | boolean>(
+    {
+      method: "xrpl_signTransaction",
+      params: {
+        tx_json: exact,
+        submit: true,
+        autofill: false,
+        options: { submit: true, autofill: false },
+      },
+    },
+    "xrpl:0",
+  );
+  openWallet();
+  let result: { tx_blob?: string; hash?: string; tx_json?: Record<string, unknown> } | boolean;
+  try {
+    result = await pendingRequest;
+  } catch (error) {
+    throw friendly(error);
+  }
+  const echoed = txBody(result);
+  if (echoed && batchEchoChanged(exact, echoed)) {
+    throw new Error(`${name} changed the swap. Decline it if it is still open. Nothing else should move.`);
+  }
+  const blob = blobOf(result);
+  if (blob && (await blobMatches(exact, blob))) {
+    const { submitSigned } = await import("@/lib/ledger");
+    const submitted = await submitSigned({ data: { txBlob: blob } });
+    if (submitted.hash) return submitted.hash;
+  }
+  const hash = hashOf(result);
+  if (hash) return hash;
+  throw new Error(`Open ${name} and approve the swap. Nothing was posted from here.`);
+}
+
+/** Co-sign a batch and return the signature. Joey must not submit it. */
+export async function coSignJoeyQr(
+  from: string,
+  tx: { TransactionType: string } & Record<string, unknown>,
+  topic?: string,
+  kind?: WcKind,
+) {
+  if (kind) activeKind = kind;
+  const name = label();
+  try {
+    const provider = await loadProvider();
+    const session = adopt(provider, topic);
+    if (!session) throw new Error(`Reconnect ${name} from the connect dialog, then try again.`);
+    if (approvedAccount(session, activeKind) !== from) throw new Error(`Reconnect ${name} from the connect dialog, then try again.`);
+    const pendingRequest = provider.request<{ tx_blob?: string; tx_json?: Record<string, unknown> }>(
+      {
+        method: "xrpl_signTransactionFor",
+        params: {
+          tx_signer: from,
+          submit: false,
+          autofill: false,
+          options: { submit: false, autofill: false },
+          tx_json: cleanTx(tx),
+        },
+      },
+      "xrpl:0",
+    );
+    openWallet();
+    const result = await pendingRequest;
+    const signed = txBody(result);
+    const blob = blobOf(result);
+    if (!signed && !blob) throw new Error(`${name} did not return the first signature. Nothing was posted.`);
+    return { tx: signed, blob };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (/method|unsupported|not found|not allowed|namespace/i.test(message)) {
+      throw new Error(`Reconnect ${name} from the connect dialog so it can sign a swap. Nothing was posted.`);
+    }
+    throw friendly(error);
+  } finally {
+    window.dispatchEvent(new CustomEvent("jungle-wallet-done"));
+  }
+}
+
+function txBody(row: unknown) {
+  if (!row || typeof row !== "object") return undefined;
+  const hit = row as { tx_json?: unknown; result?: unknown; TransactionType?: unknown };
+  if (hit.TransactionType === "Batch") return hit as Record<string, unknown>;
+  const candidate = hit.tx_json ?? hit.result;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return undefined;
+  return candidate as Record<string, unknown>;
+}
+
+function blobOf(row: unknown) {
+  if (!row || typeof row !== "object") return "";
+  const blob = (row as { tx_blob?: unknown }).tx_blob;
+  return typeof blob === "string" ? blob.trim() : "";
+}
+
+function batchEchoChanged(sent: Record<string, unknown>, got: Record<string, unknown>) {
+  if (got.TransactionType !== "Batch" || !Array.isArray(got.RawTransactions)) return false;
+  return !sameBatch(sent, got);
+}
+
+async function blobMatches(sent: Record<string, unknown>, blob: string) {
+  try {
+    const { decode, encode } = await import("ripple-binary-codec");
+    const got = decode(blob) as Record<string, unknown>;
+    if (got.TransactionType !== "Batch" || typeof got.TxnSignature !== "string" || !got.TxnSignature) return false;
+    if (got.Account !== sent.Account || Number(got.Sequence) !== Number(sent.Sequence) || Number(got.Flags) !== Number(sent.Flags)) return false;
+    if (String(got.Fee ?? "") !== String(sent.Fee ?? "")) return false;
+    return encodedInners(sent.RawTransactions, encode) === encodedInners(got.RawTransactions, encode) && encodedSigners(sent.BatchSigners) === encodedSigners(got.BatchSigners);
+  } catch {
+    return false;
+  }
+}
+
+function encodedInners(raw: unknown, encode: (tx: Record<string, unknown>) => string) {
+  if (!Array.isArray(raw)) return "";
+  return raw
+    .map((row) => {
+      const body = row && typeof row === "object" ? ((row as { RawTransaction?: unknown }).RawTransaction ?? row) : null;
+      return body && typeof body === "object" ? encode(body as Record<string, unknown>) : "";
+    })
+    .join(":");
+}
+
+function encodedSigners(raw: unknown) {
+  if (!Array.isArray(raw)) return "";
+  return raw
+    .map((row) => {
+      const signer = row && typeof row === "object" ? (row as { BatchSigner?: Record<string, unknown> }).BatchSigner : undefined;
+      if (!signer) return "";
+      return `${signer.Account ?? ""}:${String(signer.SigningPubKey ?? "").toUpperCase()}:${String(signer.TxnSignature ?? "").toUpperCase()}`;
+    })
+    .join("|");
+}
+
+function sameBatch(sent: Record<string, unknown>, got: Record<string, unknown>) {
+  if (sent.TransactionType !== "Batch") return true;
+  const sentRaw = Array.isArray(sent.RawTransactions) ? sent.RawTransactions.length : -1;
+  const gotRaw = Array.isArray(got.RawTransactions) ? got.RawTransactions.length : -2;
+  const sentSigners = Array.isArray(sent.BatchSigners) ? sent.BatchSigners.length : 0;
+  const gotSigners = Array.isArray(got.BatchSigners) ? got.BatchSigners.length : 0;
+  return got.Account === sent.Account && got.Sequence === sent.Sequence && got.Flags === sent.Flags && gotRaw === sentRaw && gotSigners === sentSigners;
 }
 
 function hashOf(row: unknown) {

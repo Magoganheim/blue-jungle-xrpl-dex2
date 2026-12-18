@@ -6,10 +6,11 @@ import { cn } from "@/lib/cn";
 import { useDesk } from "@/lib/desk";
 import { formatXrp, shortAddr } from "@/lib/format";
 import { FEE_DEST, TRADE_FEE_DROPS, batchTrade, deskFeeXrp, nftSaleFeeDrops, walletBatch } from "@/lib/fees";
-import { loadCollection, loadHeld, loadHeldArt, loadNft, findCollectionNft, listNftCollections, listNftSwaps, collectionCovers, assertNftTrade, openAtomicTrade, finishAtomicTrade, listAtomicTrades, claimAtomicTrade, confirmAtomicTrade, dropAtomicTrade, proposeDeskSwap, answerDeskSwap, cancelDeskSwap, startDeskSwap, openDeskSignature, finishDeskSignature, claimDeskSwap, confirmDeskSwap, listDeskSwaps, type NftCollection, type NftItem, type NftOffer, type NftSwap, type NftTrade, type DeskSwap } from "@/lib/nfts";
+import { loadCollection, loadHeld, loadHeldArt, loadNft, findCollectionNft, listNftCollections, listNftSwaps, collectionCovers, assertNftTrade, openAtomicTrade, finishAtomicTrade, listAtomicTrades, claimAtomicTrade, confirmAtomicTrade, dropAtomicTrade, proposeDeskSwap, answerDeskSwap, cancelDeskSwap, closeOldDeskSwaps, startDeskSwap, openDeskSignature, finishDeskSignature, aimDeskCosigner, handFirstSignature, openDeskCosign, saveDeskCosign, claimDeskSwap, confirmDeskSwap, listDeskSwaps, listOpenNftOffers, resolveNftSearch, openDeskPost, type NftCollection, type NftItem, type NftOffer, type NftSwap, type NftTrade, type DeskSwap, type OpenNftOffer } from "@/lib/nfts";
 import { nextSequence } from "@/lib/ledger";
 import { previewPathPrefix } from "@/lib/preview-path-prefix";
-import { submitConnected, submitConnectedList } from "@/lib/wallets";
+import { xamanTxDone } from "@/lib/qr-connect";
+import { coSignConnected, submitConnected, submitConnectedList } from "@/lib/wallets";
 
 type Tab = "market" | "auction" | "p2p" | "yours";
 const RIPPLE_EPOCH = 946684800;
@@ -32,6 +33,11 @@ export function NftPage() {
   const [colLoading, setColLoading] = useState(false);
   const [query, setQuery] = useState("");
   const [activeQuery, setActiveQuery] = useState("");
+  const [suggest, setSuggest] = useState<NftCollection[]>([]);
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [jumping, setJumping] = useState(false);
+  const [jumped, setJumped] = useState<NftItem | null>(null);
   const [colTried, setColTried] = useState(false);
   const [picked, setPicked] = useState<NftCollection | null>(null);
   const [priceCap, setPriceCap] = useState("");
@@ -109,6 +115,46 @@ export function NftPage() {
     };
   }, []);
 
+  useEffect(() => {
+    const open = () => {
+      if (sessionStorage.getItem(NFT_TAB_KEY) !== "p2p") return;
+      sessionStorage.removeItem(NFT_TAB_KEY);
+      setTab("p2p");
+    };
+    open();
+    window.addEventListener(NFT_TAB_EVENT, open);
+    return () => window.removeEventListener(NFT_TAB_EVENT, open);
+  }, []);
+
+  useEffect(() => {
+    if (tab !== "market" || picked) return;
+    const text = query.trim();
+    if (text.length < 2 || isNftLookup(text)) {
+      setSuggest([]);
+      setSuggesting(false);
+      return;
+    }
+    setSuggesting(true);
+    setSuggestOpen(true);
+    let on = true;
+    const timer = window.setTimeout(() => {
+      void listNftCollections({ data: { page: 1, query: text } })
+        .then((res) => {
+          if (on) setSuggest(res.collections.slice(0, 8));
+        })
+        .catch(() => {
+          if (on) setSuggest([]);
+        })
+        .finally(() => {
+          if (on) setSuggesting(false);
+        });
+    }, 180);
+    return () => {
+      on = false;
+      window.clearTimeout(timer);
+    };
+  }, [query, tab, picked]);
+
   async function moreCollections(page: number, queryText = activeQuery) {
     setColTried(true);
     setColLoading(true);
@@ -132,9 +178,42 @@ export function NftPage() {
   function findCollections(event: FormEvent) {
     event.preventDefault();
     const next = query.trim();
+    if (isNftLookup(next)) {
+      void jumpTo(next);
+      return;
+    }
+    setSuggestOpen(false);
     setActiveQuery(next);
     setCollections([]);
     void moreCollections(1, next);
+  }
+
+  async function jumpTo(text: string) {
+    const next = text.trim();
+    if (!next) return;
+    setJumping(true);
+    setSuggestOpen(false);
+    try {
+      const res = await resolveNftSearch({ data: { query: next } });
+      if (res.item) {
+        setJumped(res.item);
+        setPicked(null);
+        setQuery("");
+        setTab("market");
+        return;
+      }
+      if (res.collection) {
+        setJumped(null);
+        setQuery("");
+        setPriceCap("");
+        setRankCap("");
+        await openCollection(res.collection, { price: "", rank: "" });
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not open that link.");
+    } finally {
+      setJumping(false);
+    }
   }
 
   async function openCollection(row: NftCollection, opts?: { marker?: string; append?: boolean; price?: string; rank?: string }) {
@@ -232,9 +311,25 @@ export function NftPage() {
 
   async function searchOne(event: FormEvent) {
     event.preventDefault();
+    const raw = nftId.trim();
+    const id = raw.toUpperCase().match(/[A-F0-9]{64}/)?.[0] ?? "";
     setLoading(true);
     try {
-      const res = await loadNft({ data: { nftId } });
+      if (!id && /^https?:\/\//i.test(raw)) {
+        const foundLink = await resolveNftSearch({ data: { query: raw } });
+        if (foundLink.item) {
+          setOne(foundLink.item);
+          setNftId(foundLink.item.id);
+          return;
+        }
+        toast.error("That link is not one NFT. Open it from the market search.");
+        return;
+      }
+      if (!id) {
+        toast.error("Paste an NFT link or a 64-character NFT ID.");
+        return;
+      }
+      const res = await loadNft({ data: { nftId: id } });
       setOne(res.item);
       if (!res.item) toast.error("That NFT is not on the ledger.");
     } catch (error) {
@@ -282,28 +377,46 @@ export function NftPage() {
           loading={colLoading}
           query={query}
           activeQuery={activeQuery}
-          onQuery={setQuery}
+          suggest={suggest}
+          suggesting={suggesting}
+          suggestOpen={suggestOpen && (isNftLookup(query.trim()) || suggest.length > 0 || suggesting)}
+          jumping={jumping}
+          lookup={isNftLookup(query.trim())}
+          onQuery={(value) => {
+            setQuery(value);
+            setSuggestOpen(true);
+          }}
           onSearch={(event) => findCollections(event)}
           onOpen={(row) => {
+            setSuggestOpen(false);
+            setQuery("");
+            setJumped(null);
             setPriceCap("");
             setRankCap("");
             void openCollection(row, { price: "", rank: "" });
           }}
+          onJump={() => void jumpTo(query)}
+          onClose={() => setSuggestOpen(false)}
           onMore={() => void moreCollections(colPage + 1)}
         />
       ) : tab === "p2p" ? (
-        <form onSubmit={(event) => void searchOne(event)} className="mt-4 grid gap-2 border border-line bg-paper p-3 sm:grid-cols-[1fr_auto]">
-          <input
-            value={nftId}
-            onChange={(e) => setNftId(e.target.value.trim())}
-            placeholder="NFT ID"
-            aria-label="NFT ID"
-            className="h-10 border border-line bg-canvas px-3 text-sm outline-none focus:border-azure"
-          />
-          <Button type="submit" disabled={loading}>
-            {loading ? "Opening…" : "Open NFT"}
-          </Button>
-        </form>
+        <>
+          <form onSubmit={(event) => void searchOne(event)} className="mt-4 grid gap-2 border border-line bg-paper p-3 sm:grid-cols-[1fr_auto]">
+            <input
+              value={nftId}
+              onChange={(e) => setNftId(e.target.value.trim())}
+              placeholder="NFT link or NFT ID"
+              aria-label="NFT link or NFT ID"
+              className="h-10 border border-line bg-canvas px-3 text-sm outline-none focus:border-azure"
+            />
+            <Button type="submit" disabled={loading}>
+              {loading ? "Opening…" : "Open NFT"}
+            </Button>
+          </form>
+          <OpenOffers account={linked?.address ?? ""} />
+          {linked ? <DeskSwapInbox account={linked.address} /> : null}
+          {linked ? <SwapInbox account={linked.address} held={held} /> : null}
+        </>
       ) : tab === "yours" ? (
         <p className="mt-4 text-sm text-mist">{linked ? "NFTs this wallet holds." : "Connect a wallet to see the NFTs it holds."}</p>
       ) : tab === "auction" ? (
@@ -401,8 +514,34 @@ export function NftPage() {
         </div>
       ) : null}
 
-      {linked ? <DeskSwapInbox account={linked.address} /> : null}
-      {linked && (tab === "p2p" || tab === "yours") ? <SwapInbox account={linked.address} held={held} /> : null}
+      {tab === "market" && !picked && jumped ? (
+        <div className="mt-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-sm font-semibold">{jumped.name || "NFT"}</p>
+            <button type="button" className="text-sm font-semibold text-azure" onClick={() => setJumped(null)}>
+              Close
+            </button>
+          </div>
+          <ul className="mt-2 grid gap-3 sm:grid-cols-2">
+            <NftCard item={jumped} tab={tab} held={held} collections={collections} open onToggle={() => undefined} />
+          </ul>
+          {CLASSIC.test(jumped.issuer) ? (
+            <button
+              type="button"
+              className="mt-2 text-sm font-semibold text-azure"
+              onClick={() => {
+                const row = collectionFromItem(jumped);
+                setJumped(null);
+                setPriceCap("");
+                setRankCap("");
+                void openCollection(row, { price: "", rank: "" });
+              }}
+            >
+              Open its collection
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {tab === "market" && picked && pieceTab === "find" ? (
         finding && found.length === 0 ? (
@@ -467,9 +606,16 @@ function CollectionList({
   loading,
   query,
   activeQuery,
+  suggest,
+  suggesting,
+  suggestOpen,
+  jumping,
+  lookup,
   onQuery,
   onSearch,
   onOpen,
+  onJump,
+  onClose,
   onMore,
 }: {
   rows: NftCollection[];
@@ -479,9 +625,16 @@ function CollectionList({
   loading: boolean;
   query: string;
   activeQuery: string;
+  suggest: NftCollection[];
+  suggesting: boolean;
+  suggestOpen: boolean;
+  jumping: boolean;
+  lookup: boolean;
   onQuery: (value: string) => void;
   onSearch: (event: FormEvent) => void;
   onOpen: (row: NftCollection) => void;
+  onJump: () => void;
+  onClose: () => void;
   onMore: () => void;
 }) {
   const shown = rows;
@@ -510,17 +663,68 @@ function CollectionList({
           <p className="text-sm font-semibold">{activeQuery ? `Results for “${activeQuery}”` : "Trending"}</p>
           <p className="text-xs text-mist">{total > 0 ? `${total.toLocaleString("en-US")} collections` : "Collections on the XRP Ledger"}</p>
         </div>
-        <div className="flex w-full gap-2 sm:w-auto">
-          <input
-            value={query}
-            onChange={(e) => onQuery(e.target.value)}
-            placeholder="Search collections"
-            aria-label="Search collections"
-            className="h-10 w-full border border-line bg-paper px-3 text-sm outline-none focus:border-azure sm:w-64"
-          />
-          <Button type="submit" disabled={loading}>
-            Search
-          </Button>
+        <div className="relative w-full sm:w-80">
+          <div className="flex w-full gap-2">
+            <input
+              value={query}
+              onChange={(e) => onQuery(e.target.value)}
+              onFocus={() => {
+                if (query.trim().length >= 2) onQuery(query);
+              }}
+              onBlur={() => window.setTimeout(onClose, 160)}
+              placeholder="Collection name, or paste an NFT link"
+              aria-label="Search collections or paste an NFT link"
+              aria-expanded={suggestOpen}
+              aria-autocomplete="list"
+              autoComplete="off"
+              autoCorrect="off"
+              spellCheck={false}
+              className="h-10 w-full border border-line bg-paper px-3 text-sm outline-none focus:border-azure"
+            />
+            <Button type="submit" disabled={loading || jumping}>
+              {jumping ? "Opening…" : "Search"}
+            </Button>
+          </div>
+          {suggestOpen ? (
+            <ul className="absolute left-0 right-0 z-20 mt-1 max-h-72 overflow-auto border border-line bg-paper" role="listbox">
+              {lookup ? (
+                <li>
+                  <button
+                    type="button"
+                    className="block w-full px-3 py-3 text-left text-sm font-semibold text-azure"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={onJump}
+                  >
+                    {jumping ? "Opening…" : "Open this NFT"}
+                  </button>
+                </li>
+              ) : suggesting && suggest.length === 0 ? (
+                <li className="px-3 py-3 text-sm text-mist">Looking up collections…</li>
+              ) : suggest.length === 0 ? (
+                <li className="px-3 py-3 text-sm text-mist">No collection matched that yet.</li>
+              ) : (
+                suggest.map((row) => (
+                  <li key={`${row.issuer}:${row.taxon}`}>
+                    <button
+                      type="button"
+                      role="option"
+                      className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left hover:bg-canvas"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => onOpen(row)}
+                    >
+                      <span className="grid size-9 shrink-0 place-items-center overflow-hidden bg-ice text-2xs font-semibold text-azure">
+                        <CoverArt image={row.image} fallback={row.name.slice(0, 2)} />
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-semibold">{row.name}</span>
+                        <span className="block text-2xs text-mist">{row.floorXrp > 0 ? `Floor ${formatXrp(row.floorXrp)} XRP` : "Floor —"}</span>
+                      </span>
+                    </button>
+                  </li>
+                ))
+              )}
+            </ul>
+          ) : null}
         </div>
       </form>
       {loading && rows.length === 0 ? (
@@ -568,10 +772,17 @@ function CollectionList({
 
 const NFT_PICK_KEY = "jungle-nft-open";
 const NFT_PICK_EVENT = "jungle-nft-open";
+const NFT_TAB_KEY = "jungle-nft-tab";
+const NFT_TAB_EVENT = "jungle-nft-tab";
 
 export function queueNftOpen(row: NftCollection) {
   sessionStorage.setItem(NFT_PICK_KEY, JSON.stringify(row));
   window.dispatchEvent(new Event(NFT_PICK_EVENT));
+}
+
+export function queueNftTab() {
+  sessionStorage.setItem(NFT_TAB_KEY, "p2p");
+  window.dispatchEvent(new Event(NFT_TAB_EVENT));
 }
 
 export function NftTrendTape() {
@@ -733,7 +944,6 @@ function NftDesk({ item, tab, held, collections }: { item: NftItem; tab: Tab; he
   const walletGen = useRef(0);
   const theirGen = useRef(0);
   const theirFor = useRef("");
-  const { swaps, reload } = useSwaps(item.id, "");
   const mineNow = me !== "" && me === (live.owner || item.owner);
 
   useEffect(() => {
@@ -1084,13 +1294,10 @@ function NftDesk({ item, tab, held, collections }: { item: NftItem; tab: Tab; he
       setSignIn(true);
       return;
     }
-    if (linkedNow.provider !== "xaman") {
-      toast.error("Propose this in Xaman. You sign first, and the first signature has to be Xaman.");
-      return;
-    }
     try {
       await proposeDeskSwap({
         data: {
+          account: linkedNow.address,
           taker: holder,
           giveIds: chosen,
           wantIds: wanted,
@@ -1098,7 +1305,7 @@ function NftDesk({ item, tab, held, collections }: { item: NftItem; tab: Tab; he
           wantXrp: xrpSide === "theirs" ? xrpText : "",
         },
       });
-      toast.success("Swap proposed. Nothing is signed, and there is no clock until they accept.");
+      toast.success("Swap proposed. Open Peer to peer to see it. Nothing is signed, and there is no clock until they accept.");
       setChosen([]);
       window.dispatchEvent(new CustomEvent("jungle-swap"));
     } catch (error) {
@@ -1121,7 +1328,7 @@ function NftDesk({ item, tab, held, collections }: { item: NftItem; tab: Tab; he
   const giveShown = chosen.map((id) => walletNfts.find((nft) => nft.id === id) ?? held.find((nft) => nft.id === id) ?? null);
   const getShown = wanted.map((id) => theirPool.find((nft) => nft.id === id) ?? (id === item.id ? item : null));
   const tradeNote =
-    "Pick what you give and what you want from their wallet. Any NFT on the ledger can be in this swap, from any collection. Each side gives at least one. At most 4 NFTs move, or 3 if one side also adds XRP. Nothing is signed now. They accept or decline with no clock. When you both start, you each sign once within 30 minutes. You sign first in Xaman. They sign last in Xaman or Joey. If any NFT cannot move, nothing moves. No swap fee and no royalty.";
+    "Pick what you give and what you want from their wallet. Any NFT on the ledger can be in this swap, from any collection. Each side gives at least one. At most 4 NFTs move, or 3 if one side also adds XRP. Nothing is signed now. They accept or decline with no clock. When you both start, one wallet signs first in Xaman or Joey and the other signs and posts in Xaman or Joey within 30 minutes. The approval screen shows the NFTs both ways and any XRP. If any NFT cannot move, nothing moves. No swap fee and no royalty.";
 
   return (
     <div className={tab === "market" ? "px-3 py-3" : "border-t border-line bg-canvas px-3 py-3"}>
@@ -1213,7 +1420,12 @@ function NftDesk({ item, tab, held, collections }: { item: NftItem; tab: Tab; he
                   className="mt-1 h-11 w-full border border-line bg-paper px-3 text-sm outline-none focus:border-azure"
                 />
               </label>
-              <TradePreview give={giveShown.length ? giveShown : [null]} get={getShown.length ? getShown : [null]} />
+              <TradePreview
+                give={giveShown.length ? giveShown : [null]}
+                get={getShown.length ? getShown : [null]}
+                giveXrp={xrpSide === "mine" ? xrpText : ""}
+                getXrp={xrpSide === "theirs" ? xrpText : ""}
+              />
               <div className="mt-2 grid grid-cols-3 gap-1">
                 {(
                   [
@@ -1303,8 +1515,6 @@ function NftDesk({ item, tab, held, collections }: { item: NftItem; tab: Tab; he
               Bid for holder
             </Button>
           </div>
-          <SwapList swaps={swaps} holdIds={new Set(known.map((nft) => nft.id))} known={known} onChanged={reload} />
-          <AtomicList nftId={item.id} account={me} known={known} holdIds={new Set(known.map((nft) => nft.id).concat(mineNow ? [item.id] : []))} />
         </>
       ) : null}
       {tab === "auction" ? (
@@ -1600,28 +1810,72 @@ function useNftTx() {
     }
     return true;
   }
-  async function signDeskFirst(id: string) {
+  async function signDeskFirst(id: string): Promise<"signed" | "waiting" | false> {
     if (!linked) {
       setSignIn(true);
       return false;
     }
-    if (linked.provider !== "xaman") {
-      toast.error("The first signature needs Xaman. Nothing was submitted.");
-      return false;
-    }
+    const local = linked.provider === "joey" || linked.provider === "katz" || linked.provider === "wc";
     setBusy(true);
     try {
-      const opened = await openDeskSignature({ data: { id } });
-      const url = opened.url || `https://xumm.app/sign/${opened.uuid}`;
-      window.dispatchEvent(new CustomEvent("jungle-wallet", { detail: { name: "Xaman", url } }));
-      toast("Open Xaman and sign first. Nothing is sent until they sign last. Do not use this wallet for anything else until the swap is done.");
-      for (let i = 0; i < 90; i += 1) {
-        const done = await finishDeskSignature({ data: { id, uuid: opened.uuid } });
-        if (done.rejected) throw new Error("Xaman declined the swap. Nothing was posted.");
-        if (done.ready) return true;
-        await new Promise((resolve) => setTimeout(resolve, 2000));
+      if (local) {
+        try {
+          await startDeskSwap({ data: { id, account: linked.address, role: "first" } });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          if (!message.includes("already in its 30 minutes")) throw error;
+        }
+        await aimDeskCosigner({ data: { id, account: linked.address, cosigner: linked.address } });
+        const opened = await openDeskCosign({ data: { id, account: linked.address } });
+        const parsed: unknown = JSON.parse(opened.txJson);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("This swap can no longer be read. Nothing was signed.");
+        toast("Open Joey and sign your side. Nothing is sent until the other wallet posts this trade in Joey or Xaman. Stay in Joey.");
+        const signed = await coSignConnected(linked.provider, linked.address, parsed as { TransactionType: string } & Record<string, unknown>, {
+          userToken: linked.userToken,
+          appId: linked.appId,
+          topic: linked.topic,
+        });
+        await saveDeskCosign({ data: { id, account: linked.address, txJson: signed.tx ? JSON.stringify(signed.tx) : "", txBlob: signed.blob ?? "" } });
+        toast.success("You signed in Joey. The other wallet signs and posts in Joey or Xaman.");
+        return "signed";
       }
-      throw new Error("Open Xaman and approve the swap, then try again. Nothing was posted.");
+      if (linked.provider !== "xaman") throw new Error("Sign this swap in Xaman or Joey. Nothing was submitted.");
+      const pollXaman = async () => {
+        const opened = await openDeskSignature({ data: { id } });
+        const url = opened.url || `https://xumm.app/sign/${opened.uuid}`;
+        window.dispatchEvent(new CustomEvent("jungle-wallet", { detail: { name: "Xaman", url } }));
+        toast("Open Xaman and sign your side. Nothing is posted until the other wallet finishes in Xaman or Joey. Stay in Xaman.");
+        for (let i = 0; i < 90; i += 1) {
+          const done = await finishDeskSignature({ data: { id, uuid: opened.uuid } });
+          if (done.rejected) throw new Error("Xaman declined the swap. Nothing was posted.");
+          if (done.ready) {
+            toast.success("You signed in Xaman. The other wallet signs and posts in Xaman or Joey.");
+            return "signed" as const;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+        throw new Error("Open Xaman and approve your side, then try again. Nothing was posted.");
+      };
+      try {
+        return await pollXaman();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+        if (!message.includes("not the first signer") && !message.includes("not in its signing window")) throw error;
+        try {
+          await startDeskSwap({ data: { id, account: linked.address, role: "post" } });
+        } catch (startError) {
+          const again = startError instanceof Error ? startError.message : "";
+          if (!again.includes("already in its 30 minutes")) throw startError;
+        }
+        try {
+          return await pollXaman();
+        } catch (second) {
+          const text = second instanceof Error ? second.message : "";
+          if (!text.includes("not the first signer") && !text.includes("not in its signing window")) throw second;
+          toast("Stay in Xaman. The other wallet signs first in Xaman or Joey. Then tap Sign and post here. You do not switch wallets.");
+          return "waiting";
+        }
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "The swap was not signed. Nothing was posted.");
       return false;
@@ -1642,7 +1896,38 @@ function useNftTx() {
       if (!parsed || typeof parsed !== "object" || (parsed as { TransactionType?: unknown }).TransactionType !== "Batch") {
         throw new Error("This swap can no longer be read. Nothing was submitted.");
       }
-      toast("Open your wallet and sign last. Every NFT switches hands, or nothing moves.");
+      if (linked.provider === "xaman") {
+        const opened = await openDeskPost({ data: { id } });
+        const url = opened.url || `https://xumm.app/sign/${opened.uuid}`;
+        window.dispatchEvent(new CustomEvent("jungle-wallet", { detail: { name: "Xaman", url } }));
+        toast("Open Xaman and approve. This posts the swap. The request lists the NFTs both ways and any XRP. Every NFT switches hands, or nothing moves.");
+        let hash = "";
+        let signed = false;
+        for (let i = 0; i < 90; i += 1) {
+          const done = await xamanTxDone({ data: { uuid: opened.uuid } });
+          if (done.rejected) throw new Error("Xaman declined the swap. Nothing was posted.");
+          if (done.ok) {
+            signed = true;
+            hash = done.hash ?? "";
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+        if (!signed) throw new Error("Open Xaman and approve the swap, then try again. Nothing was posted from here.");
+        for (let i = 0; i < 15; i += 1) {
+          const confirmed = await confirmDeskSwap({ data: { id, hash } });
+          if (confirmed.settled) {
+            toast.success("Completed. The NFTs switched hands.");
+            return true;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+        window.dispatchEvent(new Event("jungle-swap"));
+        toast("Sent from Xaman. It shows as completed once the ledger has the NFTs on both sides.");
+        return false;
+      }
+      const wallet = linked.provider === "joey" ? "Joey" : "your wallet";
+      toast(`Open ${wallet} and sign. This posts the swap. Every NFT switches hands, or nothing moves.`);
       const hash = await submitConnected(
         linked.provider,
         linked.address,
@@ -1650,17 +1935,22 @@ function useNftTx() {
         { userToken: linked.userToken, appId: linked.appId, topic: linked.topic },
         { autofill: false },
       );
-      for (let i = 0; i < 8; i += 1) {
+      for (let i = 0; i < 15; i += 1) {
         const confirmed = await confirmDeskSwap({ data: { id, hash: typeof hash === "string" ? hash : "" } });
-        if (confirmed.settled) return true;
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+        if (confirmed.settled) {
+          toast.success("Completed. The NFTs switched hands.");
+          return true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000));
       }
-      toast("Sent. The ledger has not finished it yet. If it does not land, start a fresh 30 minutes.");
+      window.dispatchEvent(new Event("jungle-swap"));
+      toast("Sent. It shows as completed once the ledger has the NFTs on both sides.");
       return false;
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "The swap was not submitted.");
       return false;
     } finally {
+      window.dispatchEvent(new CustomEvent("jungle-wallet-done"));
       setBusy(false);
     }
   }
@@ -1695,7 +1985,9 @@ function useSwaps(nftId: string, account: string) {
 function DeskSwapInbox({ account }: { account: string }) {
   const { busy, signDeskFirst, submitDeskLast } = useNftTx();
   const [rows, setRows] = useState<DeskSwap[]>([]);
+  const [openId, setOpenId] = useState("");
   const [tick, setTick] = useState(0);
+  const now = Math.floor(Date.now() / 1000) - RIPPLE_EPOCH;
   useEffect(() => {
     let on = true;
     void listDeskSwaps({ data: { account } })
@@ -1712,16 +2004,86 @@ function DeskSwapInbox({ account }: { account: string }) {
     window.addEventListener("jungle-swap", bump);
     return () => window.removeEventListener("jungle-swap", bump);
   }, []);
-  if (!rows.length) return null;
+  useEffect(() => {
+    if (!rows.some((swap) => swap.status === "signing" || swap.status === "cosigned")) return;
+    const timer = window.setInterval(() => setTick((n) => n + 1), 8000);
+    return () => window.clearInterval(timer);
+  }, [rows]);
+  const openRows = rows.filter((swap) => swap.status !== "settled");
+  const doneRows = rows.filter((swap) => swap.status === "settled");
+  const oldCount = openRows.filter((swap) => !swapWindowLive(swap, now)).length;
+  async function closeOne(id: string) {
+    const res = await cancelDeskSwap({ data: { id, account } });
+    if (res.live) {
+      toast("Closed on this list. If the 30 minutes are still running, send any other transaction from either wallet or the other side can still post it. No NFT moved from this button.");
+    } else {
+      toast.success("Closed. Nothing moved.");
+    }
+    if (openId === id) setOpenId("");
+    setTick((n) => n + 1);
+  }
+  async function closeOld() {
+    try {
+      const res = await closeOldDeskSwaps({ data: { account } });
+      toast.success(res.closed ? `Closed ${res.closed} old swap${res.closed === 1 ? "" : "s"}. Nothing moved.` : "No old swaps to close.");
+      setOpenId("");
+      setTick((n) => n + 1);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Those swaps were not closed.");
+    }
+  }
   return (
     <div className="mt-4 border border-line bg-paper p-3">
-      <p className="text-sm font-semibold">Swaps</p>
-      <p className="mt-1 text-xs text-mist">Fill or kill, for any NFT on the ledger. Both sides sign once inside 30 minutes, or nothing moves. No swap fee and no royalty.</p>
-      <ul className="mt-3 space-y-3">
-        {rows.map((swap) => (
-          <DeskSwapRow key={swap.id} swap={swap} me={account} busy={busy} onDone={() => setTick((n) => n + 1)} signFirst={signDeskFirst} signLast={submitDeskLast} />
-        ))}
-      </ul>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="text-sm font-semibold">Swaps</p>
+          <p className="mt-1 text-xs text-mist">These stay on this tab only. Tap a swap to see what User 1 receives and what User 2 receives. A completed swap stays here. Open it for the transaction hash. Cancel clears one that has not finished. Close old swaps clears every unfinished one that is not inside its 30 minutes.</p>
+        </div>
+        <Button type="button" variant="outline" size="sm" disabled={busy || oldCount === 0} onClick={() => void closeOld()}>
+          Close old swaps
+        </Button>
+      </div>
+      {!openRows.length ? <p className="mt-3 text-sm text-mist">No open swaps.</p> : null}
+      {openRows.length ? (
+        <ul className="mt-3 space-y-2">
+          {openRows.map((swap) => (
+            <DeskSwapRow
+              key={swap.id}
+              swap={swap}
+              me={account}
+              busy={busy}
+              open={openId === swap.id}
+              onToggle={() => setOpenId((cur) => (cur === swap.id ? "" : swap.id))}
+              onClose={() => closeOne(swap.id)}
+              onDone={() => setTick((n) => n + 1)}
+              signFirst={signDeskFirst}
+              signLast={submitDeskLast}
+            />
+          ))}
+        </ul>
+      ) : null}
+      {doneRows.length ? (
+        <div className="mt-4 border-t border-line pt-3">
+          <p className="text-sm font-semibold">Completed</p>
+          <p className="mt-1 text-xs text-mist">Tap one to see the transaction hash.</p>
+          <ul className="mt-3 space-y-2">
+            {doneRows.map((swap) => (
+              <DeskSwapRow
+                key={swap.id}
+                swap={swap}
+                me={account}
+                busy={busy}
+                open={openId === swap.id}
+                onToggle={() => setOpenId((cur) => (cur === swap.id ? "" : swap.id))}
+                onClose={() => closeOne(swap.id)}
+                onDone={() => setTick((n) => n + 1)}
+                signFirst={signDeskFirst}
+                signLast={submitDeskLast}
+              />
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -1730,6 +2092,9 @@ function DeskSwapRow({
   swap,
   me,
   busy,
+  open,
+  onToggle,
+  onClose,
   onDone,
   signFirst,
   signLast,
@@ -1737,17 +2102,23 @@ function DeskSwapRow({
   swap: DeskSwap;
   me: string;
   busy: boolean;
+  open: boolean;
+  onToggle: () => void;
+  onClose: () => Promise<void>;
   onDone: () => void;
-  signFirst: (id: string) => Promise<boolean>;
+  signFirst: (id: string) => Promise<"signed" | "waiting" | false>;
   signLast: (id: string) => Promise<boolean>;
 }) {
   const now = Math.floor(Date.now() / 1000) - RIPPLE_EPOCH;
   const step = deskStep(swap, me, now);
   const other = me === swap.maker ? swap.taker : swap.maker;
-  const mine = me === swap.maker ? swap.makerNfts : swap.takerNfts;
-  const theirs = me === swap.maker ? swap.takerNfts : swap.makerNfts;
-  const myXrp = me === swap.maker ? swap.makerXrp : swap.takerXrp;
-  const theirXrp = me === swap.maker ? swap.takerXrp : swap.makerXrp;
+  const user1Gets = swap.takerNfts;
+  const user2Gets = swap.makerNfts;
+  const faces = useNftFaces([...user1Gets, ...user2Gets]);
+  const you1 = me === swap.maker;
+  const you2 = me === swap.taker;
+  const canAccept = step === "answer";
+  const canSign = step === "ready" || step === "cosign" || step === "submit";
   async function run(task: () => Promise<unknown>, done: string) {
     try {
       await task();
@@ -1757,79 +2128,420 @@ function DeskSwapRow({
       toast.error(error instanceof Error ? error.message : "The swap did not update.");
     }
   }
+  async function sign() {
+    try {
+      if (step === "ready" || step === "cosign") {
+        const signed = await signFirst(swap.id);
+        if (signed === "waiting") {
+          onDone();
+          return;
+        }
+        if (!signed) throw new Error("The 30 minutes started. Sign in the wallet you already connected.");
+        toast.success("Signed in this wallet.");
+        onDone();
+        return;
+      }
+      if (step === "submit") {
+        const posted = await signLast(swap.id);
+        if (posted) onDone();
+        return;
+      }
+      toast(step === "answer" ? "Accept the swap before you sign." : "It is not your turn to sign yet.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The swap was not signed.");
+    }
+  }
+  const done = swap.status === "settled";
   return (
-    <li className="border border-line bg-canvas p-2">
-      <p className="text-xs font-semibold">
-        With {shortAddr(other)} · you give {swapSide(mine, myXrp)} · you get {swapSide(theirs, theirXrp)}
-      </p>
-      <p className="mt-1 text-xs text-mist">{deskCopy(step, swap, shortAddr(other))}</p>
-      {step === "cosign" || step === "wait_cosign" || step === "submit" || step === "wait_submit" ? (
-        <p className="mt-1 text-2xs text-faint">Do not use this wallet anywhere else until this swap is done. Any other transaction from either wallet stops it, and nothing moves.</p>
-      ) : null}
-      <div className="mt-2 flex flex-wrap gap-2">
-        {step === "answer" ? (
-          <>
-            <button type="button" className="text-xs font-semibold text-azure" disabled={busy} onClick={() => void run(() => answerDeskSwap({ data: { id: swap.id, account: me, accept: true } }), "You agreed. Nothing is signed yet.")}>
-              Accept
-            </button>
-            <button type="button" className="text-xs font-semibold text-mist" disabled={busy} onClick={() => void run(() => answerDeskSwap({ data: { id: swap.id, account: me, accept: false } }), "Declined. Nothing moved.")}>
-              Decline
-            </button>
-          </>
-        ) : null}
-        {(swap.status === "proposed" || swap.status === "agreed") ? (
-          <button type="button" className="text-xs font-semibold text-mist" disabled={busy} onClick={() => void run(() => cancelDeskSwap({ data: { id: swap.id, account: me } }), "Cancelled. Nothing moved.")}>
-            Cancel
-          </button>
-        ) : null}
-        {step === "ready" ? (
+    <li className="border border-line bg-canvas">
+      <div className="flex items-stretch">
+        <button type="button" className="min-w-0 flex-1 p-2 text-left" aria-expanded={open} onClick={onToggle}>
+          <p className="text-xs font-semibold">
+            {done ? "Completed" : "With"} {shortAddr(other)}
+            <span className="ml-1 font-normal text-faint">{open ? "Hide" : "Open"}</span>
+          </p>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <MiniFaces label={you1 ? "User 1 receives · you" : "User 1 receives"} ids={user1Gets} faces={faces} xrp={swap.takerXrp} />
+            <MiniFaces label={you2 ? "User 2 receives · you" : "User 2 receives"} ids={user2Gets} faces={faces} xrp={swap.makerXrp} />
+          </div>
+        </button>
+        {done ? null : (
           <button
             type="button"
-            className="text-xs font-semibold text-azure"
+            className="min-h-11 min-w-[4.5rem] shrink-0 border-l border-line px-2 text-xs font-semibold text-mist"
             disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                await startDeskSwap({ data: { id: swap.id, account: me } });
-                if (me === swap.maker) {
-                  const ok = await signFirst(swap.id);
-                  if (!ok) throw new Error("The 30 minutes started. Sign first in Xaman before they run out.");
-                }
-              }, me === swap.maker ? "You signed first. They sign last." : "The 30 minutes started. They sign first in Xaman.")
-            }
+            onClick={() => void onClose().catch((error) => toast.error(error instanceof Error ? error.message : "The swap was not closed."))}
           >
-            Start the 30 minutes
+            Cancel
           </button>
-        ) : null}
-        {step === "cosign" ? (
-          <button type="button" className="text-xs font-semibold text-azure" disabled={busy} onClick={() => void signFirst(swap.id).then((ok) => ok && onDone())}>
-            Sign first in Xaman
-          </button>
-        ) : null}
-        {step === "submit" ? (
-          <button type="button" className="text-xs font-semibold text-azure" disabled={busy} onClick={() => void signLast(swap.id).then((ok) => ok && onDone())}>
-            Sign last
-          </button>
-        ) : null}
-        {swap.hash ? (
-          <a className="text-xs font-semibold text-azure" href={`https://xrpscan.com/tx/${swap.hash}`} target="_blank" rel="noreferrer">
-            Receipt
-          </a>
-        ) : null}
+        )}
       </div>
+      {open ? (
+        <div className="border-t border-line p-2">
+          <p className="text-sm font-semibold">What is swapped</p>
+          <p className="mt-1 text-xs text-mist">User 1 is {shortAddr(swap.maker)}{you1 ? " (you)" : ""}. User 2 is {shortAddr(swap.taker)}{you2 ? " (you)" : ""}.</p>
+          <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <SwapSide label={you1 ? "User 1 receives · you" : "User 1 receives"} ids={user1Gets} faces={faces} xrp={swap.takerXrp} sign="+" />
+            <SwapSide label={you2 ? "User 2 receives · you" : "User 2 receives"} ids={user2Gets} faces={faces} xrp={swap.makerXrp} sign="+" />
+          </div>
+          <p className="mt-2 text-xs text-mist">{deskCopy(step, swap, shortAddr(other))}</p>
+          {done ? <SwapHash hash={swap.hash} /> : null}
+          {!done && (step === "cosign" || step === "wait_cosign" || step === "submit" || step === "wait_submit") ? (
+            <p className="mt-1 text-2xs text-faint">Do not use this wallet anywhere else until this swap is done. Any other transaction from either wallet stops it, and nothing moves.</p>
+          ) : null}
+          {!done && me === swap.cosigner && (step === "cosign" || step === "wait_cosign") ? (
+            <button
+              type="button"
+              className="mt-2 text-xs font-semibold text-azure"
+              disabled={busy}
+              onClick={() => void run(() => handFirstSignature({ data: { id: swap.id, account: me } }), "The other wallet will sign first in the wallet they connected. You sign and post in this one.")}
+            >
+              I'll sign and post in this wallet
+            </button>
+          ) : null}
+          {done ? null : (
+            <div className="mt-3 grid grid-cols-3 gap-1">
+              <Button
+                size="sm"
+                className="h-11 px-1 text-xs"
+                disabled={busy || !canAccept}
+                onClick={() => void run(() => answerDeskSwap({ data: { id: swap.id, account: me, accept: true } }), "You agreed. Nothing is signed yet.")}
+              >
+                Accept
+              </Button>
+              <Button size="sm" className="h-11 px-1 text-xs" disabled={busy || !canSign} onClick={() => void sign()}>
+                Sign
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-11 px-1 text-xs"
+                disabled={busy}
+                onClick={() => void onClose().catch((error) => toast.error(error instanceof Error ? error.message : "The swap was not closed."))}
+              >
+                Close swap
+              </Button>
+            </div>
+          )}
+        </div>
+      ) : null}
     </li>
   );
 }
 
-function swapSide(ids: string[], xrp: string) {
-  const n = `${ids.length} NFT${ids.length === 1 ? "" : "s"}`;
+function SwapHash({ hash }: { hash: string }) {
+  const clean = /^[A-F0-9]{64}$/.test(hash) ? hash : "";
+  return (
+    <div className="mt-3 border border-line bg-paper p-2">
+      <p className="text-2xs font-semibold tracking-brand text-faint">TRANSACTION HASH</p>
+      {clean ? (
+        <>
+          <p className="num mt-1 break-all text-xs">{clean}</p>
+          <div className="mt-2 flex flex-wrap gap-3">
+            <button
+              type="button"
+              className="text-xs font-semibold text-azure"
+              onClick={() => {
+                void navigator.clipboard.writeText(clean).then(
+                  () => toast.success("Hash copied."),
+                  () => toast.error("Could not copy the hash."),
+                );
+              }}
+            >
+              Copy
+            </button>
+            <a className="text-xs font-semibold text-azure" href={`https://xrpscan.com/tx/${clean}`} target="_blank" rel="noreferrer">
+              View on XRPSCan
+            </a>
+          </div>
+        </>
+      ) : (
+        <p className="mt-1 text-xs text-mist">This swap completed, but the transaction hash was not stored.</p>
+      )}
+    </div>
+  );
+}
+
+function swapWindowLive(swap: DeskSwap, now: number) {
+  return (swap.status === "signing" || swap.status === "cosigned") && swap.expiration > now;
+}
+
+function MiniFaces({
+  label,
+  ids,
+  faces,
+  xrp,
+}: {
+  label: string;
+  ids: string[];
+  faces: Record<string, { name: string; image: string }>;
+  xrp: string;
+}) {
   const extra = dropsLabel(xrp);
-  return extra ? `${n} + ${extra}` : n;
+  return (
+    <div className="min-w-0">
+      <p className="truncate text-2xs text-mist">{label}</p>
+      <div className="mt-1 flex gap-1">
+        {ids.slice(0, 4).map((id) => (
+          <span key={id} className="size-10 shrink-0">
+            <FaceArt image={faces[id]?.image ?? ""} fallback={`#${id.slice(-4)}`} />
+          </span>
+        ))}
+      </div>
+      {extra ? <p className="num mt-1 text-2xs font-semibold">+ {extra}</p> : null}
+    </div>
+  );
 }
 
 function dropsLabel(drops: string) {
   const n = Number(drops) / 1_000_000;
   if (!(n > 0) || !Number.isFinite(n)) return "";
   return `${formatXrp(n)} XRP`;
+}
+
+function xrpChip(amount: string, sign: "+" | "–") {
+  const n = Number(amount);
+  if (!(n > 0) || !Number.isFinite(n)) return "";
+  return `${sign} ${formatXrp(n)} XRP`;
+}
+
+function isNftLookup(text: string) {
+  if (/[A-Fa-f0-9]{64}/.test(text)) return true;
+  return /^https?:\/\//i.test(text.trim());
+}
+
+function collectionFromItem(item: NftItem): NftCollection {
+  return {
+    name: item.collectionName || (item.taxon ? `Taxon ${item.taxon}` : "Collection"),
+    issuer: item.issuer,
+    taxon: item.taxon,
+    volumeXrp: 0,
+    sales: 0,
+    floorXrp: 0,
+    supply: 0,
+    nftId: item.id,
+    verified: false,
+    image: item.collectionImage || item.image,
+    slug: "",
+    biddsId: "",
+    sources: item.collectionSource ? [item.collectionSource] : [],
+  };
+}
+
+function useNftFaces(ids: string[]) {
+  const key = [...new Set(ids.filter((id) => NFT_HEX.test(id)))].sort().join(",");
+  const [art, setArt] = useState<Record<string, { name: string; image: string }>>({});
+  useEffect(() => {
+    const list = key ? key.split(",") : [];
+    if (!list.length) return;
+    let on = true;
+    const apply = (rows: { id: string; name: string; image: string }[]) => {
+      setArt((cur) => {
+        const next = { ...cur };
+        for (const row of rows) {
+          const prev = next[row.id];
+          next[row.id] = { name: row.name || prev?.name || "", image: row.image || prev?.image || "" };
+        }
+        return next;
+      });
+    };
+    void loadHeldArt({ data: { ids: list.slice(0, 24), quick: true } })
+      .then((res) => {
+        if (!on) return;
+        apply(res.art);
+        const missing = list.filter((id) => !res.art.some((row) => row.id === id && row.image));
+        if (!missing.length) return;
+        return loadHeldArt({ data: { ids: missing.slice(0, 24), quick: false } }).then((slow) => {
+          if (on) apply(slow.art);
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      on = false;
+    };
+  }, [key]);
+  return art;
+}
+
+function SwapSide({
+  label,
+  ids,
+  faces,
+  xrp,
+  sign,
+}: {
+  label: string;
+  ids: string[];
+  faces: Record<string, { name: string; image: string }>;
+  xrp: string;
+  sign: "+" | "–";
+}) {
+  const extra = dropsLabel(xrp);
+  return (
+    <div>
+      <p className="text-2xs text-mist">{label}</p>
+      <div className={cn("mt-1 grid gap-1", ids.length > 1 ? "grid-cols-2" : "grid-cols-1")}>
+        {ids.map((id) => {
+          const face = faces[id];
+          return (
+            <div key={id} className="border border-line bg-paper p-1">
+              <FaceArt image={face?.image ?? ""} fallback={`#${id.slice(-4)}`} />
+              <span className="mt-1 block truncate text-2xs">{face?.name || shortAddr(id)}</span>
+            </div>
+          );
+        })}
+      </div>
+      {extra ? <p className="num mt-1 text-xs font-semibold">{sign} {extra}</p> : null}
+    </div>
+  );
+}
+
+function FaceArt({ image, fallback }: { image: string; fallback: string }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [image]);
+  const src = image && !failed ? artSrc(image) : "";
+  return (
+    <span className="grid aspect-square place-items-center overflow-hidden bg-ice text-2xs font-semibold text-azure">
+      {src ? (
+        <img src={src} alt="" className="size-full object-cover" loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
+      ) : (
+        fallback
+      )}
+    </span>
+  );
+}
+
+function OpenOffers({ account }: { account: string }) {
+  const { me, busy, submitTxs } = useNftTx();
+  const setSignIn = useDesk((s) => s.setSignIn);
+  const [offers, setOffers] = useState<OpenNftOffer[]>([]);
+  const [picked, setPicked] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [tick, setTick] = useState(0);
+  const faces = useNftFaces(offers.map((offer) => offer.nftId));
+  const now = Math.floor(Date.now() / 1000) - RIPPLE_EPOCH;
+
+  useEffect(() => {
+    if (!account) {
+      setOffers([]);
+      return;
+    }
+    let on = true;
+    setLoading(true);
+    void listOpenNftOffers({ data: { account } })
+      .then((res) => {
+        if (!on) return;
+        setOffers(res.offers);
+        setPicked([]);
+      })
+      .catch((error) => {
+        if (on) toast.error(error instanceof Error ? error.message : "Could not read open offers.");
+      })
+      .finally(() => {
+        if (on) setLoading(false);
+      });
+    return () => {
+      on = false;
+    };
+  }, [account, tick]);
+
+  function oldIds() {
+    return offers.filter((offer) => (offer.expiration > 0 && offer.expiration <= now) || (offer.sell && offer.xrp === 0 && !offer.token)).map((offer) => offer.id);
+  }
+
+  async function cancel(ids: string[]) {
+    if (!me) {
+      setSignIn(true);
+      return;
+    }
+    const unique = [...new Set(ids)].slice(0, 32);
+    if (!unique.length) {
+      toast.error("Tick the offers to cancel, or there are no old ones.");
+      return;
+    }
+    const txs: Array<{ TransactionType: string } & Record<string, unknown>> = [];
+    for (let i = 0; i < unique.length; i += 8) {
+      txs.push({ TransactionType: "NFTokenCancelOffer", Account: me, NFTokenOffers: unique.slice(i, i + 8) });
+    }
+    const hashes = await submitTxs(txs);
+    if (!hashes) return;
+    toast.success(unique.length === 1 ? "Cancel is in your wallet." : `Cancel for ${unique.length} offers is in your wallet.`);
+    setTick((n) => n + 1);
+  }
+
+  return (
+    <div className="mt-3 border border-line bg-paper p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <p className="text-sm font-semibold">Your open offers</p>
+          <p className="mt-1 text-xs text-mist">These are already on the ledger. Remove old offers cancels the ones you tick. That does not move an NFT.</p>
+        </div>
+        <Button
+          type="button"
+          disabled={busy || !account}
+          onClick={() => {
+            if (!account) {
+              setSignIn(true);
+              return;
+            }
+            const ids = picked.length ? picked : oldIds();
+            void cancel(ids);
+          }}
+        >
+          {busy ? "Waiting for your wallet…" : "Remove old offers"}
+        </Button>
+      </div>
+      {!account ? <p className="mt-3 text-sm text-mist">Connect a wallet to see offers you can cancel.</p> : null}
+      {account && loading && offers.length === 0 ? <p className="mt-3 text-sm text-mist">Reading your offers…</p> : null}
+      {account && !loading && offers.length === 0 ? <p className="mt-3 text-sm text-mist">No open NFT offers on this wallet.</p> : null}
+      {offers.length > 0 ? (
+        <>
+          <button
+            type="button"
+            className="mt-3 text-xs font-semibold text-azure"
+            onClick={() => setPicked((cur) => (cur.length === offers.length ? [] : offers.map((offer) => offer.id)))}
+          >
+            {picked.length === offers.length ? "Clear selection" : "Select all"}
+          </button>
+          <ul className="mt-2 space-y-2">
+            {offers.map((offer) => {
+              const face = faces[offer.nftId];
+              const on = picked.includes(offer.id);
+              const expired = offer.expiration > 0 && offer.expiration <= now;
+              const stale = expired || (offer.sell && offer.xrp === 0 && !offer.token);
+              const price = offer.token ? offer.token : offer.xrp > 0 ? `${formatXrp(offer.xrp)} XRP` : "0 XRP";
+              return (
+                <li key={offer.id} className="flex items-center gap-2 border border-line bg-canvas p-2">
+                  <input
+                    type="checkbox"
+                    className="size-5 shrink-0 accent-azure"
+                    checked={on}
+                    aria-label={`Select offer ${offer.id.slice(-4)}`}
+                    onChange={() => setPicked((cur) => (cur.includes(offer.id) ? cur.filter((id) => id !== offer.id) : [...cur, offer.id]))}
+                  />
+                  <span className="size-14 shrink-0">
+                    <FaceArt image={face?.image ?? ""} fallback={`#${offer.nftId.slice(-4)}`} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-semibold">{face?.name || `NFT …${offer.nftId.slice(-4)}`}</span>
+                    <span className="mt-0.5 block text-xs text-mist">
+                      {offer.sell ? "Sell" : "Bid"} · {price}
+                      {offer.destination ? ` · ${shortAddr(offer.destination)}` : ""}
+                      {expired ? " · Expired" : ""}
+                      {stale && !expired ? " · Old" : ""}
+                    </span>
+                  </span>
+                  <button type="button" className="min-h-11 shrink-0 px-2 text-xs font-semibold text-azure" disabled={busy} onClick={() => void cancel([offer.id])}>
+                    Cancel
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      ) : null}
+    </div>
+  );
 }
 
 function deskStep(swap: DeskSwap, me: string, now: number) {
@@ -1851,13 +2563,13 @@ function deskCopy(step: string, swap: DeskSwap, other: string) {
   if (step === "wait_answer") return `Waiting for ${other} to accept or decline. Nothing is signed yet.`;
   if (step === "ready") {
     return swap.status === "agreed"
-      ? "You both agreed. When you are ready to sign, start the 30 minutes. The first signature needs Xaman. The last can be Xaman or Joey."
+      ? "You both agreed. Tap Sign. You stay in the wallet you connected. One wallet signs first. The other signs and posts. Joey to Joey, Xaman to Xaman, or one of each."
       : "This version finished and nothing moved. Start it again for a fresh 30 minutes.";
   }
-  if (step === "cosign") return "You sign first, in Xaman. Your wallet must not send anything else until the swap is done, or the swap stops.";
-  if (step === "wait_cosign") return `Waiting for ${other} to sign first in Xaman.`;
-  if (step === "submit") return `${other} has signed. You sign last. If any NFT cannot move, nothing moves.`;
-  if (step === "wait_submit") return `You have signed. Waiting for ${other} to sign last.`;
+  if (step === "cosign") return "Sign your side in this wallet. Nothing is posted until the other wallet finishes in the wallet they connected.";
+  if (step === "wait_cosign") return "The other wallet signs first in Xaman or Joey, whichever they connected. You stay here and post after that.";
+  if (step === "submit") return `${other} has signed. Sign and post in this wallet. The approval lists both sides. If any NFT cannot move, nothing moves.`;
+  if (step === "wait_submit") return `You have signed in this wallet. ${other} signs and posts in the wallet they connected.`;
   if (swap.status === "settled") return "Done. The NFTs swapped in one go. No swap fee and no royalty.";
   return "This swap is finished.";
 }
@@ -1866,9 +2578,6 @@ function SwapForm({ item, held, mine, locked }: { item: NftItem; held: NftItem[]
   const { me, busy } = useNftTx();
   const [give, setGive] = useState("");
   const [want, setWant] = useState("");
-  const { swaps, reload } = useSwaps(item.id, "");
-  const holdIds = new Set(held.map((row) => row.id));
-  if (mine) holdIds.add(item.id);
   const giveValue = locked && mine ? item.id : give;
   const wantValue = locked && !mine ? item.id : want;
 
@@ -1917,19 +2626,14 @@ function SwapForm({ item, held, mine, locked }: { item: NftItem; held: NftItem[]
       useDesk.getState().setSignIn(true);
       return;
     }
-    if (linkedNow.provider !== "xaman") {
-      toast.error("Propose this in Xaman. You sign first, and the first signature has to be Xaman.");
-      return;
-    }
     try {
-      await proposeDeskSwap({ data: { taker: dest, giveIds: [giveId], wantIds: [wantId], giveXrp: "", wantXrp: "" } });
+      await proposeDeskSwap({ data: { account: me, taker: dest, giveIds: [giveId], wantIds: [wantId], giveXrp: "", wantXrp: "" } });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "The swap was not proposed. Nothing was signed.");
       return;
     }
-    toast.success("Swap proposed. Nothing is signed, and there is no clock until they accept.");
+    toast.success("Swap proposed. It is on the Peer to peer tab. Nothing is signed, and there is no clock until they accept.");
     window.dispatchEvent(new CustomEvent("jungle-swap"));
-    reload();
   }
 
   return (
@@ -1984,25 +2688,24 @@ function SwapForm({ item, held, mine, locked }: { item: NftItem; held: NftItem[]
       <Button className="mt-3 w-full" disabled={busy} onClick={() => void propose()}>
         {busy ? "Waiting for your wallet…" : "Propose trade"}
       </Button>
-      <SwapList swaps={swaps} holdIds={holdIds} onChanged={reload} />
-      <AtomicList nftId={item.id} account={me} known={held} holdIds={holdIds} />
     </div>
   );
 }
 
-function TradePreview({ give, get }: { give: (NftItem | null)[]; get: (NftItem | null)[] }) {
+function TradePreview({ give, get, giveXrp, getXrp }: { give: (NftItem | null)[]; get: (NftItem | null)[]; giveXrp: string; getXrp: string }) {
   return (
     <div className="mt-2 border border-line bg-paper p-2">
       <p className="text-xs font-semibold">Trade preview</p>
       <div className="mt-2 grid grid-cols-2 gap-2">
-        <PreviewSide label="You give" items={give} />
-        <PreviewSide label="You get" items={get} />
+        <PreviewSide label="You give" items={give} xrp={giveXrp} sign="–" />
+        <PreviewSide label="You get" items={get} xrp={getXrp} sign="+" />
       </div>
     </div>
   );
 }
 
-function PreviewSide({ label, items }: { label: string; items: (NftItem | null)[] }) {
+function PreviewSide({ label, items, xrp, sign }: { label: string; items: (NftItem | null)[]; xrp: string; sign: "+" | "–" }) {
+  const chip = xrpChip(xrp, sign);
   return (
     <div>
       <p className="text-2xs text-mist">{label}</p>
@@ -2011,6 +2714,7 @@ function PreviewSide({ label, items }: { label: string; items: (NftItem | null)[
           <PreviewSlot key={nft?.id ?? `${label}-${index}`} nft={nft} />
         ))}
       </div>
+      {chip ? <p className="num mt-1 text-xs font-semibold">{chip}</p> : null}
     </div>
   );
 }

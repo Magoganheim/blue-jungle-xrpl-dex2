@@ -153,7 +153,9 @@ function XamanConnect({
       <button type="button" onClick={onBack} className="text-xs text-mist hover:text-ink">
         Back
       </button>
-      <h3 className="mt-2 text-center text-lg font-semibold">Connect with Xaman</h3>
+      <h3 className="mt-2 text-center text-lg font-semibold">Blue Jungle Dex</h3>
+      <img src="/blue-jungle.webp" alt="Blue Jungle Dex" className="mx-auto mt-3 h-28 w-28 rounded-sm object-cover object-top" />
+      <p className="mt-2 text-center text-xs text-mist">Approve Blue Jungle Dex in Xaman. This does not move funds.</p>
       <div className="mx-auto mt-3 grid w-fit place-items-center bg-white p-3">
         {image ? (
           <img src={image} width={220} height={220} alt="Xaman connect QR code" />

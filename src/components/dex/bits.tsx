@@ -192,11 +192,15 @@ export function Modal({
   open,
   title,
   onClose,
+  className,
+  pin = "end",
   children,
 }: {
   open: boolean;
   title: string;
   onClose: () => void;
+  className?: string;
+  pin?: "start" | "end";
   children: ReactNode;
 }) {
   useEffect(() => {
@@ -209,13 +213,20 @@ export function Modal({
   }, [open, onClose]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
+    <div
+      className={cn("fixed inset-x-0 bottom-0 z-50 flex justify-center", pin === "start" ? "items-start pt-2" : "items-end sm:items-center")}
+      style={{ top: "var(--grok-banner-h, 0px)" }}
+    >
       <button type="button" aria-label="Close" className="absolute inset-0 bg-navy/40" onClick={onClose} />
       <div
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="relative max-h-[88vh] w-full max-w-md overflow-y-auto rounded-t-3xl bg-paper p-5 shadow-xl sm:rounded-3xl"
+        className={cn(
+          "relative w-full max-w-md overflow-y-auto rounded-t-3xl bg-paper p-5 shadow-xl sm:rounded-3xl",
+          className,
+        )}
+        style={{ maxHeight: "calc(100dvh - var(--grok-banner-h, 0px) - 1rem)" }}
       >
         {children}
       </div>

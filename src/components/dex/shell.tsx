@@ -20,6 +20,8 @@ import { TrendingTape } from "@/components/dex/markets";
 import { NftThumb, NftTrendTape, queueNftOpen } from "@/components/dex/nfts";
 import { FEATURED_SEAL_COLLECTIONS, featuredNftCollections, type NftCollection } from "@/lib/nfts";
 import { WalletAssetList } from "@/components/dex/wallet-assets";
+import { AccountTab, Face, FriendsPanel, ProfileForm, offerProfile, useWalletProfile } from "@/components/dex/people";
+import { ChatMark, ChatSheet, openChat, useChatUnread } from "@/components/dex/chat";
 import { useWalletAssets, watchWallet } from "@/lib/wallet-assets";
 import { TRADERS, bootLaunchRadar, getMeta, marketStore, useMarket, xrpChange, allTokens } from "@/lib/market";
 
@@ -68,6 +70,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen bg-canvas text-ink">
       <div className="h-0.5 bg-azure" />
+      <div className="h-[var(--grok-banner-h,0px)]" aria-hidden="true" />
       <Header />
       <WalletHandoff />
       <FeeDueBanner />
@@ -83,10 +86,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </p>
       </footer>
       <BottomNav />
+      <ChatSheet />
       <SearchModal />
       <SignInModal />
       <MarketLoop />
-      <Toaster position="top-center" />
+      <Toaster
+        position="top-center"
+        offset={{ top: "var(--grok-banner-h, 0px)" }}
+        mobileOffset={{ top: "var(--grok-banner-h, 0px)", left: "0.75rem", right: "0.75rem" }}
+      />
       <JoeyPopup />
     </div>
   );
@@ -291,15 +299,24 @@ function Header() {
   const setSearch = useDesk((s) => s.setSearch);
   const setSignIn = useDesk((s) => s.setSignIn);
   const assets = useWalletAssets();
-  const [menu, setMenu] = useState(false);
+  const [menu, setMenu] = useState<AccountTab | null>(null);
   const path = useRouterState({ select: (s) => s.location.pathname });
   const onPaper = path.startsWith("/whitepaper");
   const chg = xrpChange(snap.xrpUsd);
   const liveBal = assets.at > 0 && linked && assets.address === linked.address;
   const shownXrp = liveBal ? assets.xrp : linked ? null : (wallet?.xrp ?? 0);
+  const profile = useWalletProfile(linked?.address ?? "");
+  useEffect(() => {
+    const onAccount = (event: Event) => {
+      const tab = (event as CustomEvent<string>).detail;
+      if (tab === "wallet" || tab === "profile" || tab === "friends") setMenu(tab);
+    };
+    window.addEventListener("jungle-account", onAccount);
+    return () => window.removeEventListener("jungle-account", onAccount);
+  }, []);
 
   return (
-    <header className="sticky top-0 z-30 border-b border-line bg-navy/95 backdrop-blur">
+    <header className="relative z-30 border-b border-line bg-navy">
       <div className="mx-auto flex h-14 max-w-5xl items-center gap-2 px-2 sm:h-16 sm:gap-3 sm:px-4">
         <Link to="/" className="flex min-w-0 items-center gap-2" aria-label="XRPL Jungle Dex home">
           <Mark className="size-9 sm:size-11" />
@@ -317,6 +334,9 @@ function Header() {
           <Link to="/portfolio" className="text-mist hover:text-ink">
             Portfolio
           </Link>
+          <button type="button" onClick={openChat} className="text-mist hover:text-ink">
+            Chat
+          </button>
         </nav>
         <div className="ml-auto flex min-w-0 items-center gap-1 sm:gap-2">
           <div className="hidden text-right md:block">
@@ -338,11 +358,15 @@ function Header() {
             {wallet && linked ? (
               <button
                 type="button"
-                onClick={() => setMenu(true)}
-                className="flex max-w-28 items-center gap-1.5 bg-paper px-2 text-sm sm:gap-2 sm:px-3"
+                onClick={() => setMenu("wallet")}
+                className="flex max-w-36 items-center gap-1.5 bg-paper px-2 text-sm sm:gap-2 sm:px-3"
               >
-                <Wallet className="hidden size-4 text-azure sm:block" />
-                <span className="hidden text-2xs tracking-brand text-faint sm:inline">{linkedLabel(linked.provider)}</span>
+                {profile?.pfp || profile?.name ? (
+                  <Face src={profile.pfp} name={profile.name} className="size-6 shrink-0" />
+                ) : (
+                  <Wallet className="size-4 shrink-0 text-azure" />
+                )}
+                <span className="hidden max-w-16 truncate text-2xs tracking-brand text-faint sm:inline">{profile?.name || linkedLabel(linked.provider)}</span>
                 <span className="num truncate">{blur ? "••••" : shownXrp == null ? "…" : formatXrp(shownXrp)}</span>
               </button>
             ) : (
@@ -356,7 +380,7 @@ function Header() {
       <FeaturedAd />
       <TrendingTape />
       <NftTrendTape />
-      <AccountSheet open={menu} onClose={() => setMenu(false)} />
+      <AccountSheet open={menu !== null} tab={menu ?? "wallet"} onTab={setMenu} onClose={() => setMenu(null)} />
     </header>
   );
 }
@@ -444,43 +468,67 @@ function FeaturedAd() {
   );
 }
 
-function AccountSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+function AccountSheet({ open, tab, onTab, onClose }: { open: boolean; tab: AccountTab; onTab: (tab: AccountTab) => void; onClose: () => void }) {
   const wallet = useDesk((s) => s.wallet);
   const linked = useDesk((s) => s.linked);
   const blur = useDesk((s) => s.blur);
   const toggleBlur = useDesk((s) => s.toggleBlur);
   const signOut = useDesk((s) => s.signOut);
+  const profile = useWalletProfile(linked?.address ?? "");
+  const tabs: { id: AccountTab; label: string }[] = [
+    { id: "wallet", label: "Wallet" },
+    { id: "profile", label: "Profile" },
+    { id: "friends", label: "Friends" },
+  ];
   return (
-    <Modal open={open && !!wallet} title="Your wallet" onClose={onClose}>
-      {wallet && (
+    <Modal open={open && !!wallet && !!linked} title="Your account" onClose={onClose} className="max-w-lg" pin="start">
+      {wallet && linked && (
         <div>
-          <p className="text-xs font-semibold tracking-brand text-azure">LINKED {linkedLabel(linked?.provider)}</p>
-          <h2 className="mt-1 text-lg font-semibold">Assets in this wallet</h2>
-          <p className="num mt-2 text-sm text-mist">{wallet.address}</p>
-          <div className="mt-3 max-h-80 overflow-y-auto">
-            <WalletAssetList onNavigate={onClose} />
+          <div className="flex gap-1">
+            {tabs.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => onTab(item.id)}
+                className={cn("h-9 border px-3 text-sm font-medium", tab === item.id ? "border-azure bg-ice text-ink" : "border-line text-mist")}
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
-          <div className="mt-4 grid gap-2">
-            <Link to="/portfolio" onClick={onClose} className="flex h-11 items-center gap-2 px-3 hover:bg-canvas">
-              <Wallet className="size-4 text-azure" /> Portfolio
-            </Link>
-            <button type="button" onClick={toggleBlur} className="flex h-11 items-center gap-2 rounded-2xl px-3 text-left hover:bg-canvas">
-              {blur ? <Eye className="size-4 text-azure" /> : <EyeOff className="size-4 text-azure" />}
-              {blur ? "Show balances" : "Blur balances"}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const linkedNow = useDesk.getState().linked;
-                if (linkedNow?.topic) void import("@/lib/joey-wc").then((mod) => mod.disconnectJoeyQr());
-                signOut();
-                onClose();
-              }}
-              className="flex h-11 items-center gap-2 rounded-2xl px-3 text-left text-down hover:bg-down-soft"
-            >
-              <LogOut className="size-4" /> Sign out
-            </button>
-          </div>
+          {tab === "profile" ? <div className="mt-4"><ProfileForm address={linked.address} onClose={onClose} /></div> : null}
+          {tab === "friends" ? <div className="mt-4"><FriendsPanel address={linked.address} onClose={onClose} /></div> : null}
+          {tab === "wallet" ? (
+            <div className="mt-4">
+              <p className="text-xs font-semibold tracking-brand text-azure">LINKED {linkedLabel(linked.provider)}</p>
+              <h2 className="mt-1 text-lg font-semibold">{profile?.name || "Assets in this wallet"}</h2>
+              <p className="num mt-2 text-sm text-mist">{wallet.address}</p>
+              <div className="mt-3 max-h-80 overflow-y-auto">
+                <WalletAssetList onNavigate={onClose} />
+              </div>
+              <div className="mt-4 grid gap-2">
+                <Link to="/portfolio" onClick={onClose} className="flex h-11 items-center gap-2 px-3 hover:bg-canvas">
+                  <Wallet className="size-4 text-azure" /> Portfolio
+                </Link>
+                <button type="button" onClick={toggleBlur} className="flex h-11 items-center gap-2 rounded-2xl px-3 text-left hover:bg-canvas">
+                  {blur ? <Eye className="size-4 text-azure" /> : <EyeOff className="size-4 text-azure" />}
+                  {blur ? "Show balances" : "Blur balances"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const linkedNow = useDesk.getState().linked;
+                    if (linkedNow?.topic) void import("@/lib/joey-wc").then((mod) => mod.disconnectJoeyQr());
+                    signOut();
+                    onClose();
+                  }}
+                  className="flex h-11 items-center gap-2 rounded-2xl px-3 text-left text-down hover:bg-down-soft"
+                >
+                  <LogOut className="size-4" /> Sign out
+                </button>
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
     </Modal>
@@ -490,6 +538,8 @@ function AccountSheet({ open, onClose }: { open: boolean; onClose: () => void })
 function BottomNav() {
   const path = useRouterState({ select: (s) => s.location.pathname });
   const setSearch = useDesk((s) => s.setSearch);
+  const linked = useDesk((s) => s.linked);
+  const unread = useChatUnread(linked?.address ?? "");
   const items = [
     { to: "/" as const, label: "Markets", icon: Menu, on: path === "/" || path.startsWith("/token") },
     { to: "/nfts" as const, label: "NFTs", icon: ImageIcon, on: path.startsWith("/nfts") },
@@ -498,10 +548,14 @@ function BottomNav() {
   ];
   return (
     <nav className="fixed inset-x-0 bottom-0 z-30 border-t border-line bg-navy/95 backdrop-blur lg:hidden">
-      <div className="grid grid-cols-5">
+      <div className="grid grid-cols-6">
         {items.slice(0, 2).map((item) => (
           <NavLink key={item.to} {...item} />
         ))}
+        <button type="button" onClick={openChat} className="flex h-16 flex-col items-center justify-center gap-1 text-2xs text-mist">
+          <ChatMark count={unread} />
+          Chat
+        </button>
         <button type="button" onClick={() => setSearch(true)} className="flex h-16 flex-col items-center justify-center gap-1 text-2xs text-mist">
           <Search className="size-5" />
           Search
@@ -674,6 +728,7 @@ function SignInModal() {
       linkWallet(provider, address, session);
       setSignIn(false);
       toast.success(`${walletName(provider)} connected.`);
+      void offerProfile(address);
     },
     [linkWallet, setSignIn],
   );

@@ -1,6 +1,7 @@
 import { deleteCookie, getCookie, getRequestProtocol, setCookie } from "@tanstack/react-start/server";
 import { randomBytes } from "node:crypto";
 import { allowXamanTx } from "@/lib/sign-allowlist";
+import { explainSwapBatch } from "@/lib/nft-atomic";
 
 const NEXT_QR = "https://services3.xmagnetic.org/ServicesAPI/NextQr";
 const USER_TOKEN = "https://api.xmagnetic.org/MagneticApi/UserToken";
@@ -148,7 +149,7 @@ async function createOwnSignIn(auth: { key: string; secret: string }) {
     headers: xamanHeaders(auth),
     body: JSON.stringify({
       txjson: { TransactionType: "SignIn" },
-      custom_meta: { instruction: "Connect XRPL Jungle Dex. This does not move funds. Later transactions still need your approval." },
+      custom_meta: { instruction: "Connect Blue Jungle Dex. This does not move funds. Later transactions still need your approval." },
       options: { submit: false, expire: 5 },
     }),
     signal: AbortSignal.timeout(8000),
@@ -266,67 +267,173 @@ export async function pushTx(txJson: string) {
   return { uuid: json.uuid, url: `https://xumm.app/sign/${json.uuid}` };
 }
 
-/** Xaman sign-in that can collect a BatchSigner without submitting. Shared QR sign-in cannot. */
+/** Older NFT locks need an own Xaman key so the signed blob can be checked here. */
 export async function tradeSigner() {
   const session = await readSession();
   if (!session) throw new Error("Reconnect Xaman, then try again.");
   if (session.mode !== "own" || !keys()) {
-    throw new Error(
-      "This trade is not posted. A standing offer could be taken without sending the other NFT. Use this desk's own Xaman sign-in, then try again. Nothing was submitted.",
-    );
+    throw new Error("This Xaman sign-in cannot hold the first signature. Nothing was posted.");
   }
   return session.address;
 }
 
-/** Ask Xaman to sign the lock only. The batch is not submitted, so no NFT offer is created. */
+/** Ask Xaman to add the first signature and not post the swap. Own API keys can require that. A shared sign-in signs the same batch inside Xaman; the other Xaman wallet posts it. */
 export async function pushTradeLock(txjson: Record<string, unknown>, instruction?: string, expireMinutes = 10) {
   const session = await readSession();
+  if (!session) throw new Error("Reconnect Xaman, then try again.");
+  const note =
+    instruction ||
+    "Sign your side of this NFT swap in Xaman. Nothing is posted yet. The other wallet posts it. If any NFT cannot move, nothing moves.";
   const auth = keys();
-  if (!session || session.mode !== "own" || !auth) {
-    throw new Error(
-      "This trade is not posted. A standing offer could be taken without sending the other NFT. Use this desk's own Xaman sign-in, then try again. Nothing was submitted.",
-    );
+  if (session.mode === "own" && auth) {
+    const res = await fetch("https://xumm.app/api/v1/platform/payload", {
+      method: "POST",
+      headers: xamanHeaders(auth),
+      body: JSON.stringify({
+        user_token: session.userToken,
+        txjson,
+        custom_meta: { instruction: note },
+        options: { submit: false, expire: expireMinutes, signer: session.address },
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error("Xaman did not open a sign request.");
+    const json = (await res.json()) as { uuid?: string; next?: { always?: string } };
+    if (!json.uuid) throw new Error("Xaman did not open a sign request.");
+    await rememberTx(json.uuid);
+    return { uuid: json.uuid, url: json.next?.always || `https://xumm.app/sign/${json.uuid}` };
   }
-  const res = await fetch("https://xumm.app/api/v1/platform/payload", {
+  let res = await fetch(XAMAN_TX, {
     method: "POST",
-    headers: xamanHeaders(auth),
+    headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({
+      txJson: JSON.stringify(txjson),
+      publicKey: session.appId,
       user_token: session.userToken,
-      txjson,
-      custom_meta: {
-        instruction:
-          instruction ||
-          "Lock this NFT trade. Nothing moves until the other wallet signs the same transaction. If any NFT cannot move, nothing moves.",
-      },
-      options: { submit: false, expire: expireMinutes, signer: session.address },
+      network: "MAINNET",
+      custom_meta: { instruction: note.slice(0, 480) },
     }),
     signal: AbortSignal.timeout(8000),
   });
-  if (!res.ok) throw new Error("Xaman did not open a sign request.");
-  const json = (await res.json()) as { uuid?: string; next?: { always?: string } };
-  if (!json.uuid) throw new Error("Xaman did not open a sign request.");
+  if (!res.ok) {
+    res = await fetch(XAMAN_TX, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({
+        txJson: JSON.stringify(txjson),
+        publicKey: session.appId,
+        user_token: session.userToken,
+        network: "MAINNET",
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+  }
+  if (!res.ok) throw new Error("Xaman did not open a sign request. Stay in Xaman and try again. Nothing was posted.");
+  const json = (await res.json()) as { uuid?: string; status?: boolean; message?: string };
+  if (!json.uuid) throw new Error(json.message || "Xaman did not open a sign request. Stay in Xaman and try again. Nothing was posted.");
   await rememberTx(json.uuid);
-  return { uuid: json.uuid, url: json.next?.always || `https://xumm.app/sign/${json.uuid}` };
+  return { uuid: json.uuid, url: `https://xumm.app/sign/${json.uuid}` };
 }
 
-export async function tradeLockHex(uuid: string): Promise<{ hex: string; rejected: boolean }> {
+export async function tradeLockHex(uuid: string): Promise<{ hex: string; rejected: boolean; signed: boolean }> {
   const session = await readSession();
   const open = await readTxs();
   const auth = keys();
-  if (!session || session.mode !== "own" || !auth || !open.includes(uuid)) return { hex: "", rejected: false };
-  const res = await fetch(`https://xumm.app/api/v1/platform/payload/${uuid}`, {
-    headers: xamanHeaders(auth),
+  if (!session || !open.includes(uuid)) return { hex: "", rejected: false, signed: false };
+  if (session.mode === "own" && auth) {
+    const res = await fetch(`https://xumm.app/api/v1/platform/payload/${uuid}`, {
+      headers: xamanHeaders(auth),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return { hex: "", rejected: false, signed: false };
+    const json = (await res.json()) as {
+      meta?: { signed?: boolean; expired?: boolean; cancelled?: boolean };
+      response?: { hex?: string };
+    };
+    if (json.meta?.expired || json.meta?.cancelled) return { hex: "", rejected: true, signed: false };
+    if (!json.meta?.signed) return { hex: "", rejected: false, signed: false };
+    return { hex: String(json.response?.hex ?? "").trim(), rejected: false, signed: true };
+  }
+  const url = `${XAMAN_STATUS}?uuid=${encodeURIComponent(uuid)}&APP_id=${encodeURIComponent(session.appId)}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) return { hex: "", rejected: false, signed: false };
+  const body = (await res.json()) as unknown;
+  if (body === true) return { hex: "", rejected: false, signed: true };
+  if (body === false) return { hex: "", rejected: true, signed: false };
+  return { hex: "", rejected: false, signed: false };
+}
+
+export async function xamanAddress() {
+  const session = await readSession();
+  if (!session) throw new Error("Reconnect Xaman, then try again.");
+  return session.address;
+}
+
+function xamanBatchRef(tx: Record<string, unknown>, owner: string) {
+  const signers = tx.BatchSigners;
+  if (!Array.isArray(signers) || signers.length !== 1 || !/^[0-9a-f-]{36}$/i.test(String(signers[0] ?? ""))) return null;
+  const bare = { ...tx };
+  delete bare.BatchSigners;
+  const read = explainSwapBatch(bare);
+  if (!read.ok || read.swap.cosigned || read.swap.submitter !== owner) return null;
+  return tx;
+}
+
+/** Sign and submit a swap the other wallet already co-signed. Works for a pushed Xaman sign-in and a shared one. */
+export async function pushSignedSwap(txjson: Record<string, unknown>, instruction: string) {
+  const session = await readSession();
+  if (!session) throw new Error("Reconnect Xaman, then try again.");
+  const unfurled = xamanBatchRef(txjson, session.address);
+  const tx = unfurled ?? allowXamanTx(txjson, session.address);
+  const note = instruction.replace(/\s+/g, " ").trim().slice(0, 480);
+  const auth = keys();
+  if (session.mode === "own") {
+    if (!auth) throw new Error("Xaman did not open a sign request.");
+    const res = await fetch("https://xumm.app/api/v1/platform/payload", {
+      method: "POST",
+      headers: xamanHeaders(auth),
+      body: JSON.stringify({
+        user_token: session.userToken,
+        txjson: tx,
+        custom_meta: {
+          instruction: note || "Sign and post this NFT swap. Every NFT switches hands, or nothing moves. No swap fee.",
+        },
+        options: { submit: true, expire: 10 },
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error("Xaman did not open a sign request.");
+    const json = (await res.json()) as { uuid?: string; next?: { always?: string } };
+    if (!json.uuid) throw new Error("Xaman did not open a sign request.");
+    await rememberTx(json.uuid);
+    return { uuid: json.uuid, url: json.next?.always || `https://xumm.app/sign/${json.uuid}` };
+  }
+  const body = {
+    txJson: JSON.stringify(tx),
+    publicKey: session.appId,
+    user_token: session.userToken,
+    network: "MAINNET",
+    custom_meta: { instruction: note },
+  };
+  let res = await fetch(XAMAN_TX, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(8000),
   });
-  if (!res.ok) return { hex: "", rejected: false };
-  const json = (await res.json()) as {
-    meta?: { signed?: boolean; expired?: boolean; cancelled?: boolean };
-    response?: { hex?: string };
-  };
-  if (json.meta?.expired || json.meta?.cancelled) return { hex: "", rejected: true };
-  if (!json.meta?.signed) return { hex: "", rejected: false };
-  const hex = String(json.response?.hex ?? "").trim();
-  return { hex, rejected: false };
+  if (!res.ok) {
+    res = await fetch(XAMAN_TX, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ txJson: body.txJson, publicKey: body.publicKey, user_token: body.user_token, network: "MAINNET" }),
+      signal: AbortSignal.timeout(8000),
+    });
+  }
+  if (!res.ok) throw new Error("Xaman did not open a sign request.");
+  const json = (await res.json()) as { uuid?: string };
+  if (!json.uuid) throw new Error("Xaman did not open a sign request.");
+  await rememberTx(json.uuid);
+  return { uuid: json.uuid, url: `https://xumm.app/sign/${json.uuid}` };
 }
 
 export async function txDone(uuid: string): Promise<{ ok: boolean; rejected: boolean; hash?: string }> {

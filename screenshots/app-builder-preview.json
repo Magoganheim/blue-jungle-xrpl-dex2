@@ -7,11 +7,14 @@
       "status": 200,
       "title": "XRPL Jungle Dex",
       "hasCanvas": false,
-      "bodyTextLen": 1727,
-      "bodyTextHash": "b300677fd73fec62d131c4540766f8da29a0019363a917291b6e8abb9b11215f",
+      "bodyTextLen": 2821,
+      "bodyTextHash": "5cc4bf2d8ccbab7e3d5add4fea687094004f9be05b65a9e3583a876b0f090c44",
       "bodyTextPrefix": "XRPL Jungle Dex NFTs Ranks Portfolio XRP $2.18 +1.20% Links Conn",
       "horizontalOverflow": false,
-      "consoleErrors": [],
+      "consoleErrors": [
+        "Failed to load resource: net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin",
+        "Failed to load resource: net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin"
+      ],
       "pageErrors": [],
       "screenshot": "/workspace/screenshots/app-builder-preview.png"
     },
@@ -21,11 +24,14 @@
       "status": 200,
       "title": "XRPL Jungle Dex",
       "hasCanvas": false,
-      "bodyTextLen": 1709,
-      "bodyTextHash": "74947f16c36d96f05b3670c845180a8cc5a25fa1a5d9ab25bae840a1405a5736",
+      "bodyTextLen": 2797,
+      "bodyTextHash": "d4c59d517d2aae7b035f43c8c9f16ed36af75da01d7a7904fdd5f433a36dd2ab",
       "bodyTextPrefix": "Links Connect Featured BL BLUE $0.0₁₁0 0.00% — Buy SE SEAL $0.0₁",
       "horizontalOverflow": false,
-      "consoleErrors": [],
+      "consoleErrors": [
+        "Failed to load resource: net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin",
+        "Failed to load resource: net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin"
+      ],
       "pageErrors": [],
       "screenshot": "/workspace/screenshots/app-builder-preview-mobile.png"
     }

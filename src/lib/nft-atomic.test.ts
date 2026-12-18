@@ -10,6 +10,7 @@ import {
   checkSwapTerms,
   dropsFromXrp,
   explainSwapBatch,
+  absorbCosign,
   nftOfferId,
   readAtomicBatch,
   readAtomicTrade,
@@ -192,5 +193,32 @@ test("a swap is fill-or-kill for any NFTs, with XRP on only one side", () => {
   const extra = structuredClone(batch);
   (extra as { Memos?: unknown }).Memos = [];
   assert.equal(explainSwapBatch(extra).ok, false);
+});
+
+test("a Joey signature fragment is attached to the prepared swap only when it verifies", () => {
+  const maker = Wallet.generate();
+  const taker = Wallet.generate();
+  const batch = buildSwapBatch({
+    submitter: taker.address,
+    cosigner: maker.address,
+    submitterNfts: [nft(taker.address, 7)],
+    cosignerNfts: [nft(maker.address, 8)],
+    submitterXrpDrops: null,
+    cosignerXrpDrops: null,
+    submitterSequence: 90,
+    cosignerSequence: 40,
+    expiration: 860000000,
+    fee: "120",
+    lastLedger: 99_000_000,
+  });
+  const prepared = structuredClone(batch);
+  signMultiBatch(maker, batch as never, { batchAccount: maker.address });
+  const signer = (batch as unknown as { BatchSigners: unknown[] }).BatchSigners[0];
+  const absorbed = absorbCosign(prepared, { tx_json: { hash: "ignored", BatchSigners: [signer] } });
+  assert.equal(swapSignatureOk(absorbed), true);
+  const forged = absorbCosign(prepared, {
+    BatchSigner: { Account: maker.address, SigningPubKey: (signer as { BatchSigner: { SigningPubKey: string } }).BatchSigner.SigningPubKey, TxnSignature: "AB".repeat(32) },
+  });
+  assert.equal(forged, null);
 });
 

@@ -31,7 +31,7 @@ export class FeePending extends Error {
   }
 }
 
-type BridgeResult = { id: string; ok: boolean; address?: string; hash?: string; message?: string; attempt?: FeeAttempt };
+type BridgeResult = { id: string; ok: boolean; address?: string; hash?: string; message?: string; attempt?: FeeAttempt; txJson?: string; blob?: string };
 
 export async function isClassicAddress(address: string) {
   if (!address.startsWith("r") || address.length < 25 || address.length > 35) return false;
@@ -249,11 +249,11 @@ export async function submitConnected(
   if (provider === "xaman") return submitXaman(from, txJson);
   if (provider === "katz" || provider === "wc") {
     const wc = await import("@/lib/joey-wc");
-    return wc.signJoeyQr(from, txJson, live?.topic, provider);
+    return wc.signJoeyQr(from, txJson, live?.topic, provider, opts);
   }
   if (provider === "joey" && (live?.topic || !isJoeyAvailable())) {
     const joey = await import("@/lib/joey-wc");
-    if (live?.topic || (await joey.hasJoeySession())) return joey.signJoeyQr(from, txJson, live?.topic, "joey");
+    if (live?.topic || (await joey.hasJoeySession())) return joey.signJoeyQr(from, txJson, live?.topic, "joey", opts);
   }
   if (isFramed() && !isJoeyAvailable() && !isJoeyPopup()) {
     const result = await askBridge({ op: "sign", account: from, tx: txJson, autofill: opts?.autofill });
@@ -261,6 +261,77 @@ export async function submitConnected(
     return result.hash;
   }
   return submitJoeyHere(from, txJson, opts);
+}
+
+/** First signature of a swap. The wallet must not submit it. */
+export async function coSignConnected(
+  provider: WalletKind,
+  from: string,
+  tx: { TransactionType: string } & Record<string, unknown>,
+  session?: WalletSession,
+) {
+  const live = await linkedSession(session);
+  if (provider === "katz" || provider === "wc" || (provider === "joey" && (live?.topic || !isJoeyAvailable()))) {
+    const wc = await import("@/lib/joey-wc");
+    const kind = provider === "katz" || provider === "wc" ? provider : "joey";
+    if (provider !== "joey" || live?.topic || (await wc.hasJoeySession())) {
+      return wc.coSignJoeyQr(from, tx, live?.topic, kind);
+    }
+  }
+  if (provider === "joey" && isFramed() && !isJoeyAvailable() && !isJoeyPopup()) {
+    const result = await askBridge({ op: "cosign", account: from, tx });
+    if (!result.ok && !result.txJson && !result.blob) throw new Error(result.message || "Joey did not sign. Nothing was posted.");
+    let parsed: Record<string, unknown> | undefined;
+    if (result.txJson) {
+      try {
+        const value = JSON.parse(result.txJson) as unknown;
+        if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+      } catch {
+        parsed = undefined;
+      }
+    }
+    if (!parsed && !result.blob) throw new Error(result.message || "Joey did not return the first signature. Nothing was posted.");
+    return { tx: parsed, blob: result.blob };
+  }
+  if (provider === "joey") return coSignJoeyHere(from, tx);
+  throw new Error("Sign this swap in Xaman or Joey. Nothing was posted.");
+}
+
+async function coSignJoeyHere(from: string, tx: { TransactionType: string } & Record<string, unknown>) {
+  const joey = await loadJoey(8000);
+  await assertMainnet(joey);
+  if (typeof joey.signTransactionFor !== "function") {
+    throw new Error("Update Joey, then sign the swap again. Nothing was posted.");
+  }
+  try {
+    const result = await joey.signTransactionFor({
+      tx_signer: from,
+      account: from,
+      chain: "xrpl:0",
+      autofill: false,
+      tx_json: tx,
+    });
+    return { tx: result.tx_json, blob: result.tx_blob };
+  } catch (error) {
+    if (!unauthorized(error)) throw friendlyJoey(error);
+    try {
+      await joey.connect({ chain: "xrpl:0", name: APP_NAME, ...(appIcon() ? { icon: appIcon() } : {}) });
+    } catch (connectError) {
+      throw friendlyJoey(connectError);
+    }
+    try {
+      const result = await joey.signTransactionFor({
+        tx_signer: from,
+        account: from,
+        chain: "xrpl:0",
+        autofill: false,
+        tx_json: tx,
+      });
+      return { tx: result.tx_json, blob: result.tx_blob };
+    } catch (retryError) {
+      throw friendlyJoey(retryError);
+    }
+  }
 }
 
 export async function connectGem() {
@@ -505,6 +576,10 @@ async function handleBridge(data: { id: string; op: string; account?: string; tx
   if (data.op === "sign" && data.account && data.tx && typeof data.tx.TransactionType === "string") {
     const hash = await submitJoeyHere(data.account, data.tx as { TransactionType: string }, { autofill: data.autofill });
     return { id: data.id, ok: true, hash };
+  }
+  if (data.op === "cosign" && data.account && data.tx && typeof data.tx.TransactionType === "string") {
+    const signed = await coSignJoeyHere(data.account, data.tx as { TransactionType: string });
+    return { id: data.id, ok: true, txJson: signed.tx ? JSON.stringify(signed.tx) : "", blob: signed.blob };
   }
   if (data.op === "fee" && data.account && typeof data.xrp === "number") {
     const attempt = await beginJoeyFee(data.account, data.xrp);

@@ -243,7 +243,11 @@ function signatureOk(tx: unknown, initiator: string, sig: string, pub: string) {
     txIDs: row.RawTransactions.map((inner) => innerHash(inner.RawTransaction)),
     batchAccount: initiator,
   });
-  return verify(message, sig, pub);
+  try {
+    return verify(message, sig, pub);
+  } catch {
+    return false;
+  }
 }
 
 export function atomicSignatureOk(tx: unknown) {
@@ -688,5 +692,46 @@ export function swapSignatureOk(tx: unknown) {
   const read = explainSwapBatch(tx);
   if (!read.ok || !read.swap.cosigned) return false;
   return signatureOk(tx, read.swap.cosigner, read.swap.sig, read.swap.pub);
+}
+
+type LooseSig = { account: string; pub: string; sig: string };
+
+function walkSigs(value: unknown, out: LooseSig[], depth: number) {
+  if (!value || typeof value !== "object" || depth > 6) return;
+  if (Array.isArray(value)) {
+    for (const item of value) walkSigs(item, out, depth + 1);
+    return;
+  }
+  const row = value as Record<string, unknown>;
+  if (row.BatchSigner && typeof row.BatchSigner === "object") walkSigs(row.BatchSigner, out, depth + 1);
+  if (row.Signer && typeof row.Signer === "object") walkSigs(row.Signer, out, depth + 1);
+  const pub = String(row.SigningPubKey ?? "").trim().toUpperCase();
+  const sig = String(row.TxnSignature ?? "").trim().toUpperCase();
+  const account = typeof row.Account === "string" ? row.Account : "";
+  if (account && HEX_KEY.test(pub) && HEX_KEY.test(sig) && pub.length >= 66 && sig.length >= 10) out.push({ account, pub, sig });
+  for (const key of ["tx_json", "result", "BatchSigners", "Signers"]) {
+    if (row[key] !== undefined) walkSigs(row[key], out, depth + 1);
+  }
+}
+
+/** Joey may return only the co-signature. Attach it to the batch this desk built, and keep it only if it verifies. */
+export function absorbCosign(prepared: unknown, returned: unknown): Record<string, unknown> | null {
+  const base = explainSwapBatch(prepared);
+  if (!base.ok || base.swap.cosigned || !prepared || typeof prepared !== "object" || Array.isArray(prepared)) return null;
+  const sigs: LooseSig[] = [];
+  walkSigs(returned, sigs, 0);
+  const seen = new Set<string>();
+  for (const sig of sigs) {
+    if (sig.account !== base.swap.cosigner) continue;
+    const key = `${sig.pub}:${sig.sig}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const batch = {
+      ...(prepared as Record<string, unknown>),
+      BatchSigners: [{ BatchSigner: { Account: sig.account, SigningPubKey: sig.pub, TxnSignature: sig.sig } }],
+    };
+    if (swapSignatureOk(batch)) return batch;
+  }
+  return null;
 }
 

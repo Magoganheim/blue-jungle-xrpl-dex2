@@ -7,8 +7,8 @@
       "status": 200,
       "title": "XRPL Jungle Dex",
       "hasCanvas": false,
-      "bodyTextLen": 1473,
-      "bodyTextHash": "dfeb01cba91543e329876234f9e54c628075ec845414d27e07734640b0e60858",
+      "bodyTextLen": 1727,
+      "bodyTextHash": "b300677fd73fec62d131c4540766f8da29a0019363a917291b6e8abb9b11215f",
       "bodyTextPrefix": "XRPL Jungle Dex NFTs Ranks Portfolio XRP $2.18 +1.20% Links Conn",
       "horizontalOverflow": false,
       "consoleErrors": [],
@@ -21,9 +21,9 @@
       "status": 200,
       "title": "XRPL Jungle Dex",
       "hasCanvas": false,
-      "bodyTextLen": 1455,
-      "bodyTextHash": "f242ed4722a847e2baca4addfb73013f08ec38ad2ba24edd40af8c93e8c164f0",
-      "bodyTextPrefix": "Links Connect BL $0.0₁₁0 0.00% — Buy Top trending BC BCHAMP $0.0",
+      "bodyTextLen": 1709,
+      "bodyTextHash": "74947f16c36d96f05b3670c845180a8cc5a25fa1a5d9ab25bae840a1405a5736",
+      "bodyTextPrefix": "Links Connect Featured BL BLUE $0.0₁₁0 0.00% — Buy SE SEAL $0.0₁",
       "horizontalOverflow": false,
       "consoleErrors": [],
       "pageErrors": [],
@@ -32,7 +32,5 @@
   },
   "brandWarnings": [],
   "authWarnings": [],
-  "verdictFile": "/workspace/screenshots/app-builder-built.json",
-  "divergesFromBaseline": false,
-  "baselineReasons": []
+  "verdictFile": "/workspace/screenshots/app-builder-built.json"
 }
